@@ -92,6 +92,8 @@ jobs:
     needs: plan
     if: needs.plan.outputs.sha != ''
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
@@ -104,6 +106,16 @@ jobs:
           java-version: '17'
       - run: touch local.properties
       - run: git submodule update --init --recursive iq80-leveldb/upstream snappy-java/upstream
+      - name: Determine Ex release version
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STABLE: ${{ inputs.stable }}
+        run: |
+          set -euo pipefail
+          node --test tools/ex-version.test.mjs
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            node tools/ex-version.mjs | tee -a "$GITHUB_OUTPUT"
       - name: Rebuild native libraries
         run: |
           set -euo pipefail
@@ -115,7 +127,18 @@ jobs:
           bash tools/build-gpu-helper.sh --tests
           bash tools/build-ex-gamepad.sh
           bash tools/build-gn-download.sh
-      - run: ./gradlew --max-workers=2 :app:assembleModernRelease -PexVersionCode=$((10000+GITHUB_RUN_NUMBER)) -PexBuild="$GITHUB_RUN_NUMBER"
+      - name: Build and check Android version
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          REVISION: ${{ steps.version.outputs.suffix }}
+        run: |
+          set -euo pipefail
+          code=$((10000 + GITHUB_RUN_NUMBER))
+          ./gradlew --max-workers=2 :app:assembleModernRelease -PexVersionCode="$code" -PexRevision="$REVISION"
+          aapt=$(find "$ANDROID_HOME/build-tools" -name aapt | sort -V | tail -1)
+          "$aapt" dump badging app/build/outputs/apk/modern/release/*.apk > "$RUNNER_TEMP/badging"
+          grep -F "versionCode='$code' versionName='$VERSION'" "$RUNNER_TEMP/badging"
+          echo "GameNative-Ex $VERSION (Android code $code)" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
           name: modern
@@ -147,7 +170,7 @@ jobs:
           echo ready=true >> "$GITHUB_OUTPUT"
 
   publish:
-    needs: [plan, promote]
+    needs: [plan, promote, apk]
     if: needs.promote.outputs.ready == 'true' && vars.EX_RELEASES == 'enabled'
     runs-on: ubuntu-latest
     permissions:
@@ -175,7 +198,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TARGET: ${{ needs.plan.outputs.sha }}
           STABLE: ${{ inputs.stable }}
+          VERSION: ${{ needs.apk.outputs.version }}
         run: |
+          set -euo pipefail
           flags=(--prerelease)
           if [[ "$STABLE" == true ]]; then flags=(--latest); fi
-          gh release create "ex-$GITHUB_RUN_NUMBER" GameNative-Ex.apk SHA256SUMS --repo "$GITHUB_REPOSITORY" --target "$TARGET" --title "GameNative-Ex $GITHUB_RUN_NUMBER" --generate-notes "${flags[@]}"
+          gh release create "$VERSION" GameNative-Ex.apk SHA256SUMS --repo "$GITHUB_REPOSITORY" --target "$TARGET" --title "GameNative-Ex $VERSION" --generate-notes "${flags[@]}"

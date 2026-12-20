@@ -6,6 +6,8 @@ Android package: `app.gamenative.steamidra`. Source namespace and JNI names rema
 
 [Ex builds and checks](https://github.com/Arc293/GameNative-Ex/actions/workflows/ex.yml) · [Signed releases](https://github.com/Arc293/GameNative-Ex/releases) · [Sync and signing guide](docs/ex-releases.md)
 
+Release names follow GameNative’s version. For example, `1.4.2-ex.2-beta.1` is the first preview of the second Ex release based on GameNative 1.4.2.
+
 ## Getting started
 
 1. Install the built APK on an ARM64 Android device (Android 10 or later for the modern flavor). Complete GameNative's runtime setup and sign in to Steam.

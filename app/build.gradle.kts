@@ -66,7 +66,7 @@ android {
 
     defaultConfig {
         applicationId = "app.gamenative.steamidra"
-        versionNameSuffix = "-ex." + providers.gradleProperty("exBuild").getOrElse("1")
+        versionNameSuffix = "-ex." + providers.gradleProperty("exRevision").getOrElse("dev")
 
         minSdk = 26
 
@@ -74,7 +74,7 @@ android {
         buildConfigField("boolean", "XR_BUILD", "false")
         buildConfigField("boolean", "MODERN_XR", "false")
 
-        versionCode = providers.gradleProperty("exVersionCode").orNull?.toInt() ?: 30
+        versionCode = 30
         versionName = "1.4.2"
 
         buildConfigField("boolean", "GOLD", "false")
@@ -131,6 +131,9 @@ android {
             "proguard-rules.pro",
         )
     }
+
+    // Leave upstream version assignments intact so future merges can update both values.
+    providers.gradleProperty("exVersionCode").orNull?.let { defaultConfig.versionCode = it.toInt() }
 
     flavorDimensions += "androidApi"
     productFlavors {
