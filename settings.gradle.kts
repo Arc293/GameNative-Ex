@@ -20,6 +20,6 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "gamenative"
+rootProject.name = "GameNative-Ex"
 include(":app")
 include(":ubuntufs")
