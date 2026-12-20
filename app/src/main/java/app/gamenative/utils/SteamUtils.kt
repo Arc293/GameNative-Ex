@@ -16,9 +16,11 @@ import app.gamenative.enums.Marker
 import app.gamenative.enums.SpecialGameSaveMapping
 import app.gamenative.enums.SteamRealm
 import app.gamenative.events.SteamEvent
+import app.gamenative.launch.BaseAppResolver
 import app.gamenative.service.SteamService
 import app.gamenative.service.SteamService.Companion.getAppDirName
 import app.gamenative.service.SteamService.Companion.getAppInfoOf
+import app.gamenative.ui.STEAM_EMULATOR_ARCHIVE
 import app.gamenative.ui.component.TIMEOUT_SHOW_OFFLINE_OPTION_SECONDS
 import app.gamenative.workshop.compatibility.SlayTheSpireModTheSpireCompatibility
 import com.winlator.container.Container
@@ -34,6 +36,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.Paths
 import java.nio.file.StandardCopyOption
@@ -63,7 +66,7 @@ object SteamUtils {
      * Matches GOG/Epic/Amazon AuthManager.hasStoredCredentials convention.
      */
     fun hasStoredCredentials(): Boolean =
-        PrefManager.username.isNotEmpty() && PrefManager.refreshToken.isNotEmpty()
+        PrefManager.username.isNotEmpty() && PrefManager.hasRefreshToken
 
     // fall back at the same moment the banner would offer "Continue Offline".
     const val STEAM_LOGIN_AWAIT_MS: Long = TIMEOUT_SHOW_OFFLINE_OPTION_SECONDS * 1000L
@@ -281,6 +284,11 @@ object SteamUtils {
         val steamAppId = ContainerUtils.extractGameIdFromContainerId(appId)
         val appDirPath = SteamService.getAppDirPath(steamAppId)
         if (MarkerUtils.hasMarker(appDirPath, Marker.STEAM_DLL_REPLACED)) {
+            val container = ContainerUtils.getContainer(context, appId)
+            replacedSteamApiSettingsDirs(appDirPath).forEach {
+                syncSteamInputActionSets(container, steamAppId, it)
+                updateBaseAppPaths(it, container)
+            }
             return
         }
         MarkerUtils.removeMarker(appDirPath, Marker.STEAM_DLL_RESTORED)
@@ -373,7 +381,13 @@ object SteamUtils {
         val container = ContainerUtils.getContainer(context, appId)
         val steamRootDir = File(container.getRootDir(), ".wine/drive_c/Program Files (x86)/Steam")
 
-        if (MarkerUtils.hasMarker(appDirPath, Marker.STEAM_COLDCLIENT_USED) && File(container.getRootDir(), ".wine/drive_c/Program Files (x86)/Steam/steamclient_loader_x64.exe").exists()) {
+        val archiveMarker = File(steamRootDir, ".gamenative_coldclient")
+        if (MarkerUtils.hasMarker(appDirPath, Marker.STEAM_COLDCLIENT_USED) && File(steamRootDir, "steamclient_loader_x64.exe").exists() &&
+            archiveMarker.exists() && archiveMarker.readText().trim() == STEAM_EMULATOR_ARCHIVE
+        ) {
+            val settingsDir = File(steamRootDir, "steam_settings").toPath()
+            syncSteamInputActionSets(container, steamAppId, settingsDir)
+            updateBaseAppPaths(settingsDir, container)
             return
         }
         MarkerUtils.removeMarker(appDirPath, Marker.STEAM_DLL_REPLACED)
@@ -390,12 +404,13 @@ object SteamUtils {
         }
 
         val imageFs = ImageFs.find(context)
-        val downloaded = File(imageFs.getFilesDir(), "experimental-drm-20260116.tzst")
+        val downloaded = File(imageFs.getFilesDir(), STEAM_EMULATOR_ARCHIVE)
         TarCompressorUtils.extract(
             TarCompressorUtils.Type.ZSTD,
             downloaded,
             imageFs.getRootDir(),
         )
+        archiveMarker.writeText(STEAM_EMULATOR_ARCHIVE)
         putBackSteamDlls(appDirPath)
         restoreUnpackedExecutable(context, steamAppId)
 
@@ -543,6 +558,17 @@ object SteamUtils {
             exeCommandLine = sanitizedExeCommandLine,
         )
     }
+
+    /** Like Steam: a launch config's arguments only go to that config's own executable. */
+    internal fun launchConfigArguments(launchInfo: LaunchInfo?, exePath: String): String {
+        val info = launchInfo ?: return ""
+        val launchExe = normalizeLaunchExe(info.executable)
+        if (launchExe.isEmpty() || !normalizeLaunchExe(exePath).equals(launchExe, ignoreCase = true)) return ""
+        return info.arguments.trim()
+    }
+
+
+    private fun normalizeLaunchExe(path: String): String = path.replace('\\', '/').trim().trim('/')
 
     private fun sanitizeColdClientArgumentText(value: String): String =
         value.filter { char ->
@@ -759,18 +785,32 @@ object SteamUtils {
     }
 
     private fun createAppManifest(context: Context, steamAppId: Int, language: String) {
+        val steamappsDir = File(ImageFs.find(context).wineprefix, "drive_c/Program Files (x86)/Steam/steamapps")
+        writeAppLibraryEntry(steamappsDir, steamAppId, language, isBaseApp = false)
+    }
+
+    /**
+     * Links the app's install dir under steamapps/common and writes its appmanifest and depotcache.
+     * A base app gets no Steamworks redistributables manifest, only updates when launched, and is
+     * skipped when its link name is [reservedLinkName] or a real folder. Returns the link name, or
+     * null when nothing was written.
+     */
+    private fun writeAppLibraryEntry(
+        steamappsDir: File,
+        steamAppId: Int,
+        language: String,
+        isBaseApp: Boolean,
+        reservedLinkName: String? = null,
+    ): String? {
         try {
             Timber.i("Attempting to createAppManifest for appId: $steamAppId")
             val appInfo = SteamService.getAppInfoOf(steamAppId)
             if (appInfo == null) {
                 Timber.w("No app info found for appId: $steamAppId")
-                return
+                return null
             }
 
-            val imageFs = ImageFs.find(context)
-
             // Create the steamapps folder structure
-            val steamappsDir = File(imageFs.wineprefix, "drive_c/Program Files (x86)/Steam/steamapps")
             if (!steamappsDir.exists()) {
                 steamappsDir.mkdirs()
             }
@@ -784,14 +824,19 @@ object SteamUtils {
             // Get game directory info
             val gameDir = File(SteamService.getAppDirPath(steamAppId))
             val gameName = gameDir.name
-            val sizeOnDisk = calculateDirectorySize(gameDir)
+            // Use the actual install directory name
+            val actualInstallDir = appInfo.config.installDir.takeIf { SteamService.isSafeAppDirName(it) } ?: gameName
+            // Steam finds a base app it never launches by its installdir, so link it under that name
+            val linkName = if (isBaseApp && actualInstallDir.none { it == '/' || it == '\\' }) actualInstallDir else gameName
+            if (isBaseApp && linkName == reservedLinkName) {
+                Timber.w("Base app $steamAppId would take the launched app's folder name $linkName; not linking it")
+                return null
+            }
 
             // Create symlink from Steam common directory to actual game directory
-            val steamGameLink = File(commonDir, gameName)
-            if (!steamGameLink.exists()) {
-                Files.createSymbolicLink(steamGameLink.toPath(), gameDir.toPath())
-                Timber.i("Created symlink from ${steamGameLink.absolutePath} to ${gameDir.absolutePath}")
-            }
+            val steamGameLink = File(commonDir, linkName)
+            if (!linkAppDir(steamGameLink.toPath(), gameDir.toPath()) && isBaseApp) return null
+            val sizeOnDisk = calculateDirectorySize(gameDir)
 
             val installedBranch = SteamService.getInstalledApp(steamAppId)?.branch ?: "public"
             val buildId = (appInfo.branches[installedBranch] ?: appInfo.branches["public"])?.buildId ?: 0L
@@ -825,15 +870,12 @@ object SteamUtils {
                 appendLine("\t\"LastUpdated\"\t\t\"${System.currentTimeMillis() / 1000}\"")
                 appendLine("\t\"SizeOnDisk\"\t\t\"$sizeOnDisk\"")
                 appendLine("\t\"buildid\"\t\t\"$buildId\"")
-
-                // Use the actual install directory name
-                val actualInstallDir = appInfo.config.installDir.ifEmpty { gameName }
-                appendLine("\t\"installdir\"\t\t\"${escapeString(actualInstallDir)}\"")
+                appendLine("\t\"installdir\"\t\t\"${escapeString(if (isBaseApp) linkName else actualInstallDir)}\"")
 
                 appendLine("\t\"LastOwner\"\t\t\"0\"")
                 appendLine("\t\"BytesToDownload\"\t\t\"0\"")
                 appendLine("\t\"BytesDownloaded\"\t\t\"0\"")
-                appendLine("\t\"AutoUpdateBehavior\"\t\t\"0\"")
+                appendLine("\t\"AutoUpdateBehavior\"\t\t\"${if (isBaseApp) 1 else 0}\"")
                 appendLine("\t\"AllowOtherDownloadsWhileRunning\"\t\t\"0\"")
                 appendLine("\t\"ScheduledAutoUpdate\"\t\t\"0\"")
 
@@ -888,7 +930,7 @@ object SteamUtils {
             }
 
             // Create separate ACF for Steamworks Common Redistributables if we have shared depots
-            if (sharedDepots.isNotEmpty()) {
+            if (!isBaseApp && sharedDepots.isNotEmpty()) {
                 val steamworksAcfContent = buildString {
                     appendLine("\"AppState\"")
                     appendLine("{")
@@ -910,34 +952,152 @@ object SteamUtils {
 
                 Timber.i("Created Steamworks Common Redistributables ACF manifest at ${steamworksAcfFile.absolutePath}")
             }
-
+            return linkName
         } catch (e: Exception) {
             Timber.e(e, "Failed to create ACF manifest for appId $steamAppId")
+            return null
         }
     }
 
-    private fun escapeString(input: String?): String {
+    /**
+     * Points [link] at [target]. A symlink to anywhere else is replaced; a real file or folder is left
+     * alone and the call returns false.
+     */
+    internal fun linkAppDir(link: Path, target: Path): Boolean {
+        if (Files.isSymbolicLink(link)) {
+            if (Files.readSymbolicLink(link) == target) return true
+            Files.delete(link)
+            Timber.i("Replacing symlink $link, which did not point to $target")
+        } else if (Files.exists(link, LinkOption.NOFOLLOW_LINKS)) {
+            Timber.w("$link is not a symlink; leaving it in place")
+            return false
+        }
+        Files.createSymbolicLink(link, target)
+        Timber.i("Created symlink from $link to $target")
+        return true
+    }
+
+    private const val BASE_APPS_RECORD = ".gamenative_base_apps"
+
+    private fun steamappsDirOf(container: Container): File =
+        File(container.getRootDir(), ".wine/drive_c/Program Files (x86)/Steam/steamapps")
+
+    /** Base apps a previous [syncBaseAppLibrary] linked in this steamapps dir: app id to link name. */
+    internal fun readLinkedBaseApps(steamappsDir: File): Map<Int, String> {
+        val record = File(steamappsDir, BASE_APPS_RECORD)
+        if (!record.isFile) return emptyMap()
+        return record.readLines().mapNotNull { line ->
+            val parts = line.split('\t', limit = 2)
+            val id = parts[0].trim().toIntOrNull() ?: return@mapNotNull null
+            id to parts.getOrElse(1) { "" }.trim()
+        }.toMap()
+    }
+
+    /**
+     * Adds the installed base game an add-on runs on to the add-on container's Steam library, so Steam
+     * and the emulator see it as installed, and removes base games linked by an earlier call that no
+     * longer apply. True when the linked set changed.
+     */
+    fun syncBaseAppLibrary(context: Context, container: Container, steamAppId: Int): Boolean = try {
+        val steamappsDir = steamappsDirOf(container)
+        // without app info nothing is known about the base game, so the links of an earlier launch stay
+        val app = SteamService.getAppInfoOf(steamAppId) ?: return false
+        val baseAppId =
+            BaseAppResolver.baseAppToLink(app, { id -> getAppInfoOf(id) }, { id -> SteamService.isAppInstalled(id) })
+        val mainLinkName = File(SteamService.getAppDirPath(steamAppId)).name
+        syncBaseAppLibrary(steamappsDir, steamAppId, mainLinkName, baseAppId) { baseId ->
+            writeAppLibraryEntry(steamappsDir, baseId, container.language, isBaseApp = true, reservedLinkName = mainLinkName)
+        }
+    } catch (e: Exception) {
+        Timber.e(e, "Failed to sync the base app library for appId $steamAppId")
+        false
+    }
+
+    internal fun syncBaseAppLibrary(
+        steamappsDir: File,
+        steamAppId: Int,
+        mainLinkName: String,
+        baseAppId: Int?,
+        writeBaseApp: (Int) -> String?,
+    ): Boolean {
+        val recorded = readLinkedBaseApps(steamappsDir)
+        val linked = baseAppId?.let { id -> writeBaseApp(id)?.let { mapOf(id to it) } }.orEmpty()
+        val commonDir = File(steamappsDir, "common")
+        recorded.forEach { (id, linkName) ->
+            if (id == steamAppId) return@forEach
+            if (id !in linked) File(steamappsDir, "appmanifest_$id.acf").delete()
+            if (linkName.isEmpty() || linkName == mainLinkName || linkName in linked.values) return@forEach
+            val link = File(commonDir, linkName).toPath()
+            if (Files.isSymbolicLink(link)) {
+                Files.delete(link)
+                Timber.i("Removed base app link $link")
+            }
+        }
+        val record = File(steamappsDir, BASE_APPS_RECORD)
+        if (linked.isEmpty()) {
+            record.delete()
+        } else {
+            steamappsDir.mkdirs()
+            record.writeText(linked.entries.joinToString("") { (id, linkName) -> "$id\t$linkName\n" })
+        }
+        return recorded != linked
+    }
+
+    /** `[app::paths]` entries for the base apps linked into [container]'s Steam library. */
+    private fun baseAppPathLines(container: Container): List<String> =
+        readLinkedBaseApps(steamappsDirOf(container)).map { (id, linkName) ->
+            "$id=C:\\Program Files (x86)\\Steam\\steamapps\\common\\${linkName.replace('/', '\\')}"
+        }
+
+    private val BASE_APP_PATH_LINE = Regex("""^\d+=C:\\Program Files \(x86\)\\Steam\\steamapps\\common\\.*""")
+
+    /**
+     * [ini] with its `[app::paths]` base app entries replaced by [baseLines]. The launched app's own
+     * entry is relative, so only absolute steamapps\common entries are treated as base apps.
+     */
+    internal fun withBaseAppPaths(ini: String, baseLines: List<String>): String {
+        val lines = ini.lines().toMutableList()
+        if (lines.lastOrNull()?.isEmpty() == true) lines.removeAt(lines.size - 1)
+        val header = lines.indexOfFirst { it.trim().equals("[app::paths]", ignoreCase = true) }
+        if (header < 0) {
+            if (baseLines.isEmpty()) return ini
+            if (lines.isNotEmpty()) lines.add("")
+            lines.add("[app::paths]")
+            lines.addAll(baseLines)
+            return lines.joinToString("\n", postfix = "\n")
+        }
+        var end = header + 1
+        while (end < lines.size && !lines[end].trim().startsWith("[")) end++
+        val section = lines.subList(header + 1, end).filterNot { BASE_APP_PATH_LINE.matches(it.trim()) }.toMutableList()
+        var insertAt = section.size
+        while (insertAt > 0 && section[insertAt - 1].isBlank()) insertAt--
+        section.addAll(insertAt, baseLines)
+        val result = lines.subList(0, header + 1) + section + lines.subList(end, lines.size)
+        return result.joinToString("\n", postfix = "\n")
+    }
+
+    /** Brings an existing configs.app.ini up to date with the base apps linked into [container]. */
+    private fun updateBaseAppPaths(settingsDir: Path, container: Container) {
+        val appIni = settingsDir.resolve("configs.app.ini").toFile()
+        if (!appIni.isFile) return
+        try {
+            val current = appIni.readText()
+            val updated = withBaseAppPaths(current, baseAppPathLines(container))
+            if (updated != current) appIni.writeText(updated)
+        } catch (e: IOException) {
+            Timber.w(e, "Failed to update base app paths in ${appIni.absolutePath}")
+        }
+    }
+
+    internal fun escapeString(input: String?): String {
         if (input == null) return ""
-        return input.replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r")
+        // Backslash first: KeyValues text treats it as the escape character, so a CheckGuid path like
+        // Binaries\Win32\XComGame.exe must be written Binaries\\Win32\\XComGame.exe, as Steam writes it.
+        return input.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r")
     }
 
     private fun calculateDirectorySize(directory: File): Long {
-        if (!directory.exists() || !directory.isDirectory()) {
-            return 0L
-        }
-
-        var size = 0L
-        try {
-            directory.walkTopDown().forEach { file ->
-                if (file.isFile()) {
-                    size += file.length()
-                }
-            }
-        } catch (e: Exception) {
-            Timber.w(e, "Error calculating directory size")
-        }
-
-        return size
+        return StorageUtils.directorySizeOnDisk(directory.toPath())
     }
 
     /**
@@ -1297,8 +1457,6 @@ object SteamUtils {
                 ?: container.javaClass.getMethod("getLanguage").invoke(container) as? String)
                 ?: "english"
         }.getOrDefault("english").lowercase()
-        val useSteamInput = isSteamInputEnabled(container, steamAppId)
-
         // Get appInfo to check if saveFilePatterns exist (used for both user and app configs)
         val appInfo = getAppInfoOf(steamAppId)
 
@@ -1361,10 +1519,11 @@ object SteamUtils {
                 // Some games required this path to be setup for detecting dlc, e.g. Vampire Survivors
                 val gameDir = File(SteamService.getAppDirPath(steamAppId))
                 val gameName = gameDir.name
-                val actualInstallDir = appInfo.config.installDir.ifEmpty { gameName }
+                val actualInstallDir = appInfo.config.installDir.takeIf { SteamService.isSafeAppDirName(it) } ?: gameName
                 appendLine()
                 appendLine("[app::paths]")
                 appendLine("$steamAppId=./steamapps/common/$actualInstallDir")
+                baseAppPathLines(container).forEach { appendLine(it) }
 
                 // Setup for cloud save
                 appendLine()
@@ -1390,25 +1549,7 @@ object SteamUtils {
         if (Files.notExists(mainIni)) Files.createFile(mainIni)
         mainIni.toFile().writeText(mainIniContent)
 
-        val controllerDir = settingsDir.resolve("controller")
-        if (useSteamInput) {
-            val controllerVdfText = SteamService.resolveSteamControllerVdfText(steamAppId)
-            if (!controllerVdfText.isNullOrEmpty()) {
-                runCatching {
-                    SteamControllerVdfUtils.generateControllerConfig(controllerVdfText, controllerDir)
-                }.onFailure { error ->
-                    Timber.w(error, "Failed to generate controller config for $steamAppId")
-                }
-            }
-        } else {
-            runCatching {
-                if (Files.exists(controllerDir)) {
-                    controllerDir.toFile().deleteRecursively()
-                }
-            }.onFailure { error ->
-                Timber.w(error, "Failed to delete controller config for $steamAppId")
-            }
-        }
+        syncSteamInputActionSets(container, steamAppId, settingsDir)
 
         // Write supported languages list
         val supportedLanguagesFile = settingsDir.resolve("supported_languages.txt")
@@ -1467,9 +1608,7 @@ object SteamUtils {
                 val uniqueDirs = LinkedHashSet<String>()
                 windowsPatterns.forEach { pattern ->
                     val root = if (pattern.root.name == "GameInstall") "gameinstall" else pattern.root.name
-                    val path = pattern.path
-                        .replace("{64BitSteamID}", "{::64BitSteamID::}")
-                        .replace("{Steam3AccountID}", "{::Steam3AccountID::}")
+                    val path = gseSteamIdPlaceholders(pattern.path)
                     uniqueDirs.add("{::$root::}/$path")
                 }
 
@@ -1618,16 +1757,59 @@ object SteamUtils {
     }
 
     /**
-     * A game that ships its own Steam Input action manifest hands input to Steam Input, so it is driven
-     * only when that manifest has a layout for a pad type we can present, whatever the container switch
-     * says. Every other game follows the container switch.
+     * Rebuilds the emulator's Steam Input action sets when Steam Input is on for the game and removes them
+     * when it is off or no layout resolves. The emulator takes the mere presence of `steam_settings/controller`
+     * as Steam Input being on, so this runs on every emulator launch, including the ones that keep the
+     * installed emulator files and skip the full settings rewrite, and never leaves an older layout behind.
+     */
+    private fun syncSteamInputActionSets(container: Container, steamAppId: Int, settingsDir: Path) {
+        val controllerDir = settingsDir.resolve("controller")
+        if (Files.exists(controllerDir) && !controllerDir.toFile().deleteRecursively()) {
+            Timber.w("Failed to delete controller config for $steamAppId at $controllerDir")
+        }
+        if (!isSteamInputEnabled(container, steamAppId)) return
+        val controllerVdfText = SteamService.resolveSteamControllerVdfText(steamAppId)
+        if (controllerVdfText.isNullOrEmpty()) return
+        runCatching {
+            SteamControllerVdfUtils.generateControllerConfig(controllerVdfText, controllerDir)
+        }.onFailure { error ->
+            Timber.w(error, "Failed to generate controller config for $steamAppId")
+        }
+    }
+
+    /** The emulator settings directories next to each replaced steam_api dll, as recorded at replacement time. */
+    private fun replacedSteamApiSettingsDirs(appDirPath: String): List<Path> {
+        val root = Paths.get(appDirPath)
+        val list = root.resolve("orig_dll_path.txt")
+        if (Files.notExists(list)) return emptyList()
+        return Files.readAllLines(list)
+            .filter { it.isNotBlank() }
+            .mapNotNull { root.resolve(it.trim()).parent?.resolve("steam_settings") }
+            .distinct()
+            .filter { Files.isDirectory(it) }
+    }
+
+    /**
+     * A game that ships its own Steam Input action manifest hands input to Steam Input and gets nothing
+     * otherwise, so under the real Steam client (headless, GUI or Bionic) it is driven whenever that manifest
+     * has a layout for a pad type the client can present, whatever the container switch says. The emulator
+     * follows the container switch for every game: it never hides the physical pad, so its Steam Input
+     * controller sits next to the XInput one, and a layout it converts only partly loses actions.
      */
     fun isSteamInputEnabled(container: Container, appId: Int): Boolean =
-        if (SteamService.hasOwnSteamInputManifest(appId)) {
-            SteamService.hasCompatibleSteamInputManifest(appId, container.isLaunchHeadlessSteam)
-        } else {
-            container.getExtra("useSteamInput", "false").toBoolean()
-        }
+        steamInputEnabledFor(
+            realClient = container.isLaunchRealSteam || container.isLaunchBionicSteam,
+            switchOn = container.getExtra("useSteamInput", "false").toBoolean(),
+            ownManifest = SteamService.hasOwnSteamInputManifest(appId),
+            compatibleManifest = { SteamService.hasCompatibleSteamInputManifest(appId, container.isLaunchHeadlessSteam) },
+        )
+
+    internal fun steamInputEnabledFor(
+        realClient: Boolean,
+        switchOn: Boolean,
+        ownManifest: Boolean,
+        compatibleManifest: () -> Boolean,
+    ): Boolean = if (realClient && ownManifest) compatibleManifest() else switchOn
 
     /**
      * Per-app Steam Input preference the client reads from localconfig
@@ -1754,6 +1936,21 @@ object SteamUtils {
         return SteamService.userSteamId?.convertToUInt64()?.toLong()
             ?: PrefManager.steamUserSteamId64.takeIf { it != 0L }
     }
+
+    private val steamId64Placeholder = Regex("\\{64BitSteamID\\}", RegexOption.IGNORE_CASE)
+    private val steam3AccountIdPlaceholder = Regex("\\{Steam3AccountID\\}", RegexOption.IGNORE_CASE)
+
+    fun substituteSteamIdPlaceholders(path: String): String =
+        steam3AccountIdPlaceholder.replace(
+            steamId64Placeholder.replace(path, getSteamId64().toString()),
+            getSteam3AccountId().toString(),
+        )
+
+    fun gseSteamIdPlaceholders(path: String): String =
+        steam3AccountIdPlaceholder.replace(
+            steamId64Placeholder.replace(path, "{::64BitSteamID::}"),
+            "{::Steam3AccountID::}",
+        )
 
     fun getSteam3AccountId(): Long? {
         return SteamService.userSteamId?.accountID?.toLong()

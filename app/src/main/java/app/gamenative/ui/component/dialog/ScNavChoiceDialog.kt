@@ -2,6 +2,7 @@ package app.gamenative.ui.component.dialog
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -9,7 +10,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
@@ -18,6 +18,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import app.gamenative.ui.theme.ThemedDialogSurface
 
 /**
  * A controller-navigable replacement for a Material `DropdownMenu`: a small modal that lists [options] as a d-pad
@@ -35,13 +36,13 @@ fun <T> ScNavChoiceDialog(
 ) {
     val nav = remember { ScNavState() }
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        Surface(
+        ThemedDialogSurface(
             modifier = Modifier.fillMaxWidth(0.8f).padding(8.dp),
             shape = MaterialTheme.shapes.large,
             color = MaterialTheme.colorScheme.surface,
         ) {
             ScNavDialogColumn(nav, onBack = onDismiss, modifier = Modifier.padding(16.dp)) {
-                Text(title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(bottom = 8.dp))
+                Box(Modifier.padding(bottom = 8.dp)) { ScBackTitle(title, onBack = onDismiss, style = MaterialTheme.typography.titleMedium) }
                 val listScroll = rememberScrollState()
                 ScScrollbar(listScroll, Modifier.heightIn(max = 420.dp)) {
                     Column(modifier = Modifier.verticalScroll(listScroll)) {

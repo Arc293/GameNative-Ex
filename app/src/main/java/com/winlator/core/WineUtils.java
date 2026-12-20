@@ -18,11 +18,17 @@ import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
+import java.util.Objects;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import app.gamenative.PrefManager;
+import app.gamenative.utils.PhysXLayout;
 import timber.log.Timber;
 
 public abstract class WineUtils {
+    private static final Pattern WINE_MAJOR_VERSION = Pattern.compile("^[A-Za-z]+-(\\d+)[.-]");
+
     public static void createDosdevicesSymlinks(Context context, Container container) throws IOException {
         String dosdevicesPath = (new File(container.getRootDir(), ".wine/dosdevices")).getPath();
         File[] files = (new File(dosdevicesPath)).listFiles();
@@ -241,6 +247,25 @@ public abstract class WineUtils {
         }
     }
 
+    public static boolean usesWineWmDecoders(String wineVersion, boolean builtinWmDecoderDlls) {
+        if (!builtinWmDecoderDlls || wineVersion == null || !wineVersion.contains("arm64ec")) return false;
+        Matcher matcher = WINE_MAJOR_VERSION.matcher(wineVersion);
+        return matcher.find() && Integer.parseInt(matcher.group(1)) >= 11;
+    }
+
+    public static void setWmDecoderDllOverrides(File userRegFile, boolean useNative, boolean wineDecoders) {
+        final String dllOverridesKey = "Software\\Wine\\DllOverrides";
+        String value = !useNative ? null : wineDecoders ? "builtin" : "native,builtin";
+        try (WineRegistryEditor registryEditor = new WineRegistryEditor(userRegFile)) {
+            for (String dlname : new String[]{"wmvdecod", "wmadmod"}) {
+                String current = registryEditor.getStringValue(dllOverridesKey, dlname);
+                if (Objects.equals(current, value)) continue;
+                if (value == null) registryEditor.removeValue(dllOverridesKey, dlname);
+                else registryEditor.setStringValue(dllOverridesKey, dlname, value);
+            }
+        }
+    }
+
     private static void applyDllOverrides(WineRegistryEditor registryEditor, JSONObject wincomponentsJSONObject, String identifier, boolean useNative) {
         final String dllOverridesKey = "Software\\Wine\\DllOverrides";
         try {
@@ -260,8 +285,11 @@ public abstract class WineUtils {
         }
     }
 
-    public static void setWinComponentRegistryKeys(File systemRegFile, String identifier, boolean useNative) {
-        if (identifier.equals("directsound")) {
+    public static void setWinComponentRegistryKeys(File systemRegFile, String identifier, boolean useNative, boolean builtinWmDecoderDlls) {
+        if (identifier.equals(PhysXLayout.COMPONENT)) {
+            PhysXLayout.applyRegistry(systemRegFile, useNative);
+        }
+        else if (identifier.equals("directsound")) {
             try (WineRegistryEditor registryEditor = new WineRegistryEditor(systemRegFile)) {
                 final String key64 = "Software\\Classes\\CLSID\\{083863F1-70DE-11D0-BD40-00A0C911CE86}\\Instance\\{E30629D1-27E5-11CE-875D-00608CB78066}";
                 final String key32 = "Software\\Classes\\Wow6432Node\\CLSID\\{083863F1-70DE-11D0-BD40-00A0C911CE86}\\Instance\\{E30629D1-27E5-11CE-875D-00608CB78066}";
@@ -371,6 +399,11 @@ public abstract class WineUtils {
         else if (identifier.equals("wmdecoder")) {
             try (WineRegistryEditor registryEditor = new WineRegistryEditor(systemRegFile)) {
                 if (useNative) {
+                    registryEditor.setStringValue("Software\\Classes\\Wow6432Node\\CLSID\\{2EEB4ADF-4578-4D10-BCA7-BB955F56320A}\\InprocServer32", null, "C:\\windows\\system32\\wmadmod.dll");
+                    registryEditor.setStringValue("Software\\Classes\\Wow6432Node\\CLSID\\{82D353DF-90BD-4382-8BC2-3F6192B76E34}\\InprocServer32", null, "C:\\windows\\system32\\wmvdecod.dll");
+                }
+                else if (builtinWmDecoderDlls) {
+                    // Wine 10+ registers these CLSIDs in wmadmod/wmvdecod, not in winegstreamer.dll
                     registryEditor.setStringValue("Software\\Classes\\Wow6432Node\\CLSID\\{2EEB4ADF-4578-4D10-BCA7-BB955F56320A}\\InprocServer32", null, "C:\\windows\\system32\\wmadmod.dll");
                     registryEditor.setStringValue("Software\\Classes\\Wow6432Node\\CLSID\\{82D353DF-90BD-4382-8BC2-3F6192B76E34}\\InprocServer32", null, "C:\\windows\\system32\\wmvdecod.dll");
                 }

@@ -3,9 +3,11 @@ package app.gamenative.utils
 import app.gamenative.data.GameSource
 import app.gamenative.enums.Marker
 import com.winlator.container.Container
+import com.winlator.core.ProcessHelper
 import io.mockk.every
 import io.mockk.mockk
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.After
 import org.junit.Before
@@ -124,14 +126,14 @@ class PreInstallStepsTest {
         PreInstallSteps.markAllDone(container)
 
         val expectedMarkers = listOf(
-            Marker.VCREDIST_INSTALLED,
-            Marker.PHYSX_INSTALLED,
-            Marker.OPENAL_INSTALLED,
-            Marker.XNA_INSTALLED,
             Marker.GOG_SCRIPT_INSTALLED,
             Marker.UBISOFT_CONNECT_INSTALLED,
         )
         assertTrue(expectedMarkers.all { marker -> File(gameDir, marker.fileName).exists() })
+        assertFalse(File(gameDir, Marker.VCREDIST_INSTALLED.fileName).exists())
+        assertFalse(File(gameDir, Marker.OPENAL_INSTALLED.fileName).exists())
+        assertFalse(File(gameDir, Marker.PHYSX_INSTALLED.fileName).exists())
+        assertFalse(File(gameDir, Marker.XNA_INSTALLED.fileName).exists())
     }
 
     @Test
@@ -157,6 +159,28 @@ class PreInstallStepsTest {
         assertEquals(
             "wine explorer /desktop=shell,1024x768 winhandler.exe cmd /c \"echo step1 & taskkill /F /IM explorer.exe & wineserver -k\"",
             result.first().executable,
+        )
+    }
+
+    @Test
+    fun unquotedArgs_leavesNoQuoteForWineToEscape() {
+        assertEquals(
+            "A:\\_CommonRedist\\DotNet\\4.7\\Microsoft\\ .NET\\ Framework\\ 4.7.2.cmd",
+            PreInstallSteps.unquotedArgs("\"A:\\_CommonRedist\\DotNet\\4.7\\Microsoft .NET Framework 4.7.2.cmd\""),
+        )
+        assertEquals(
+            "A:\\x.exe /DIR=C:\\Program\\ Files /q",
+            PreInstallSteps.unquotedArgs("\"A:\\x.exe\"  /DIR=\"C:\\Program Files\" /q"),
+        )
+    }
+
+    @Test
+    fun unquotedArgs_splitsBackIntoTheProgramAndItsArguments() {
+        val command = "\"A:\\My Game\\setup.exe\" /S \"/D=A:\\My Game\""
+
+        assertEquals(
+            listOf("/system/bin/wine", "A:\\My Game\\setup.exe", "/S", "/D=A:\\My Game"),
+            ProcessHelper.splitCommand("/system/bin/wine " + PreInstallSteps.unquotedArgs(command)).toList(),
         )
     }
 

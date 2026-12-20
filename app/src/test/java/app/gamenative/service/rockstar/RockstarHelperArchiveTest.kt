@@ -56,6 +56,37 @@ class RockstarHelperArchiveTest {
         assertTrue(script.contains("\"device_name\":\"DEVICE\""))
     }
 
+    @Test fun fallsBackToTheNewestCompleteOlderHelper() {
+        val files = temporary.newFolder()
+        assertNull(RockstarHelperArchive.installedDirectory(files))
+        val current = RockstarHelperArchive.ensureExtracted(files) { rockstarTestArchive().inputStream() }
+        val older = File(current.parentFile, "rgschost-20000101")
+        assertTrue(current.renameTo(older))
+        val incomplete = File(current.parentFile, "rgschost-20000102").apply { mkdirs() }
+        File(incomplete, "rgscstub.exe").writeText("partial")
+        assertFalse(RockstarHelperArchive.isReady(files))
+        assertEquals(older, RockstarHelperArchive.installedDirectory(files))
+        RockstarHelperArchive.ensureExtracted(files) { rockstarTestArchive().inputStream() }
+        assertEquals(RockstarHelperArchive.directory(files), RockstarHelperArchive.installedDirectory(files))
+    }
+
+    @Test fun picksTheNewestOlderHelperByDateAndSameDayBuild() {
+        val files = temporary.newFolder()
+        val current = RockstarHelperArchive.ensureExtracted(files) { rockstarTestArchive().inputStream() }
+        val root = current.parentFile!!
+        fun copy(name: String) = File(root, name).also { current.copyRecursively(it) }
+        copy("rgschost-20000101")
+        copy("rgschost-20000101.9")
+        val newest = copy("rgschost-20000101.10")
+        copy("backup-rgschost-20991231")
+        copy("rgschost-20991231-backup")
+        current.deleteRecursively()
+        assertEquals(newest, RockstarHelperArchive.installedDirectory(files))
+        assertEquals(20000101L to 0L, RockstarHelperArchive.versionOrder("rgschost-20000101"))
+        assertEquals(20000101L to 1L, RockstarHelperArchive.versionOrder("rgschost-20000101.1"))
+        assertNull(RockstarHelperArchive.versionOrder("rgschost-20991231-backup"))
+    }
+
     @Test fun installsDownloadedArchive() {
         val files = temporary.newFolder()
         val archive = temporary.newFile().apply { writeBytes(rockstarTestArchive()) }
@@ -78,5 +109,25 @@ class RockstarHelperArchiveTest {
         }
         assertFalse(RockstarHelperArchive.isReady(files))
         assertFalse(File(files, "outside").exists())
+    }
+
+    @Test fun usesTheVersionTheServerNamed() {
+        val files = temporary.newFolder()
+        File(files, "helper-versions.json").writeText(
+            """{"rgschost":{"releases":[{"version":"20990101","sha256":"${"a".repeat(64)}"}],"socialClubVerified":"2.4.0.400"}}""",
+        )
+        assertEquals("20990101", RockstarHelperArchive.version(files))
+        assertEquals("2.4.0.400", RockstarHelperArchive.socialClubVerified(files))
+        val destination = RockstarHelperArchive.ensureExtracted(files) { rockstarTestArchive().inputStream() }
+        assertEquals("rgschost-20990101", destination.name)
+        assertEquals(destination, RockstarHelperArchive.installedDirectory(files))
+    }
+
+    @Test fun aWithdrawnVersionIsNotUsedWhileTheCompiledOneIsThere() {
+        val files = temporary.newFolder()
+        assertEquals(RockstarHelperArchive.VERSION, RockstarHelperArchive.version(files))
+        val compiled = RockstarHelperArchive.ensureExtracted(files) { rockstarTestArchive().inputStream() }
+        compiled.copyRecursively(File(compiled.parentFile, "rgschost-20990101"))
+        assertEquals(compiled, RockstarHelperArchive.installedDirectory(files))
     }
 }

@@ -13,8 +13,10 @@ import android.util.Base64
 import app.gamenative.ui.data.Achievement
 import app.gamenative.ui.util.GameInviteNotificationManager
 import app.gamenative.ui.util.SnackbarManager
+import app.gamenative.service.PicsAppInfo.resolveAppKeyValues
 import app.gamenative.service.callback.GameInviteCallback
 import app.gamenative.service.cloud.CloseSyncTracker
+import app.gamenative.service.cloud.PendingSaveUploads
 import app.gamenative.service.handler.GameInviteHandler
 import androidx.room.withTransaction
 import app.gamenative.BuildConfig
@@ -32,6 +34,8 @@ import app.gamenative.data.EncryptedAppTicket
 import app.gamenative.data.GameProcessInfo
 import app.gamenative.data.GameSource
 import app.gamenative.data.LaunchInfo
+import app.gamenative.data.forBranch
+import app.gamenative.data.windowsLaunchEntries
 import app.gamenative.data.OwnedGames
 import app.gamenative.data.PostSyncInfo
 import app.gamenative.data.PreferredCopyOption
@@ -59,6 +63,7 @@ import app.gamenative.enums.SaveLocation
 import app.gamenative.enums.SyncResult
 import app.gamenative.events.AndroidEvent
 import app.gamenative.events.SteamEvent
+import app.gamenative.filedetect.GameFileDetection
 import app.gamenative.utils.ContainerUtils
 import app.gamenative.utils.DepotManifestFiles
 import app.gamenative.utils.FileUtils
@@ -70,6 +75,7 @@ import app.gamenative.utils.Net
 import app.gamenative.utils.SteamUtils
 import app.gamenative.utils.asyncIsolated
 import app.gamenative.utils.CURRENT_UFS_PARSE_VERSION
+import app.gamenative.utils.UFS_PATH_LOGIC_PARSE_VERSION
 import app.gamenative.utils.generateSteamApp
 import app.gamenative.workshop.WorkshopManager
 import com.winlator.container.Container
@@ -89,11 +95,14 @@ import `in`.dragonbra.javasteam.networking.steam3.ProtocolTypes
 import `in`.dragonbra.javasteam.protobufs.steamclient.SteammessagesClientObjects.ECloudPendingRemoteOperation
 import `in`.dragonbra.javasteam.protobufs.steamclient.SteammessagesCloudconfigstoreSteamclient
 import `in`.dragonbra.javasteam.protobufs.steamclient.SteammessagesFamilygroupsSteamclient
+import `in`.dragonbra.javasteam.protobufs.steamclient.SteammessagesParentalSteamclient
 import `in`.dragonbra.javasteam.protobufs.steamclient.SteammessagesPlayerSteamclient
 import app.gamenative.data.SteamCollectionRepository
+import app.gamenative.shadercache.FossilizeManager
 import app.gamenative.steam.CloudConfigStoreService
 import app.gamenative.steam.SteamCollectionParser
 import `in`.dragonbra.javasteam.rpc.service.FamilyGroups
+import `in`.dragonbra.javasteam.rpc.service.Parental
 import `in`.dragonbra.javasteam.rpc.service.Player
 import `in`.dragonbra.javasteam.steam.authentication.AuthSessionDetails
 import `in`.dragonbra.javasteam.steam.authentication.AuthenticationException
@@ -104,6 +113,7 @@ import `in`.dragonbra.javasteam.steam.discovery.FileServerListProvider
 import `in`.dragonbra.javasteam.steam.discovery.ServerQuality
 import `in`.dragonbra.javasteam.steam.handlers.steamapps.GamePlayedInfo
 import `in`.dragonbra.javasteam.steam.handlers.steamapps.License
+import `in`.dragonbra.javasteam.steam.handlers.steamapps.PICSProductInfo
 import `in`.dragonbra.javasteam.steam.handlers.steamapps.PICSRequest
 import `in`.dragonbra.javasteam.steam.handlers.steamapps.SteamApps
 import `in`.dragonbra.javasteam.steam.handlers.steamapps.callback.DepotKeyCallback
@@ -123,6 +133,7 @@ import `in`.dragonbra.javasteam.steam.handlers.steamuser.callback.LoggedOnCallba
 import `in`.dragonbra.javasteam.steam.handlers.steamuser.callback.PlayingSessionStateCallback
 import `in`.dragonbra.javasteam.steam.handlers.steamuserstats.Stats
 import `in`.dragonbra.javasteam.steam.handlers.steamuserstats.SteamUserStats
+import `in`.dragonbra.javasteam.steam.handlers.steamuserstats.callback.UserStatsCallback
 import `in`.dragonbra.javasteam.steam.handlers.steamworkshop.SteamWorkshop
 import `in`.dragonbra.javasteam.steam.steamclient.AsyncJobFailedException
 import `in`.dragonbra.javasteam.steam.steamclient.SteamClient
@@ -155,6 +166,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import javax.inject.Inject
 import kotlin.io.path.pathString
 import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -165,6 +177,11 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.BufferOverflow
 import okio.Path.Companion.toPath
 import kotlinx.coroutines.channels.Channel
@@ -277,7 +294,11 @@ class SteamService : Service(), IChallengeUrlChanged {
     private var _steamCloud: SteamCloud? = null
     private var _steamUserStats: SteamUserStats? = null
     private var _steamFamilyGroups: FamilyGroups? = null
+    private var _steamParental: Parental? = null
     private var _steamPlayer: Player? = null
+
+    // for GreenworksCloudClient, so greenworks shares SteamAutoCloud's handler without loosening _steamCloud.
+    internal fun steamCloudHandler(): SteamCloud? = _steamCloud
 
     private var _loginResult: LoginResult = LoginResult.Failed
 
@@ -341,6 +362,34 @@ class SteamService : Service(), IChallengeUrlChanged {
     private val preferredLenderByAppId: ConcurrentHashMap<Int, Long> = ConcurrentHashMap()
     /** steamId64 → display name for family members when known */
     private val familyMemberNames: ConcurrentHashMap<Long, String> = ConcurrentHashMap()
+
+    sealed class ParentalState {
+        companion object {
+            // EParentalFeature.Library: when this bit is set in enabled_features the whole library is allowed.
+            private const val PARENTAL_FEATURE_LIBRARY = 11
+
+            // Only a child member of a Steam family is held to the allowlist. An adult with Family View on
+            // their own account unlocks it with a PIN in Steam, and the app has no PIN entry.
+            fun restrictsLibrary(isChildMember: Boolean, isEnabled: Boolean, enabledFeatures: Int): Boolean =
+                isChildMember && isEnabled && (enabledFeatures and (1 shl PARENTAL_FEATURE_LIBRARY)) == 0
+        }
+
+        data object Loading : ParentalState()
+        data object Unrestricted : ParentalState()
+        data class Restricted(val allowedAppIds: Set<Int>) : ParentalState()
+
+        // null = show everything. Loading falls back to the per-account cache so a known child stays filtered before the RPC returns
+        fun resolveAllowedAppIds(cached: () -> Set<Int>?): Set<Int>? = when (this) {
+            is Restricted -> allowedAppIds
+            is Loading -> cached()
+            is Unrestricted -> null
+        }
+    }
+
+    @Volatile
+    private var parentalState: ParentalState = PrefManager.parentalAllowedAppIds.let { cached ->
+        if (cached != null) ParentalState.Restricted(cached) else ParentalState.Loading
+    }
 
     private val appTokens: ConcurrentHashMap<Int, Long> = ConcurrentHashMap()
 
@@ -474,6 +523,14 @@ class SteamService : Service(), IChallengeUrlChanged {
                 depotKeyPrep.remove(appId)
                 prep.owner.updateStatusMessage(null)
             }
+        }
+
+        // first .exe launch entry for [os]; null when no match or it has no arguments.
+        fun getLaunchArgumentsForOs(appId: Int, os: OS = OS.windows): String? {
+            val launches = getAppInfoOf(appId)?.config?.launch ?: return null
+            val idx = launches.indexOfFirst { os in it.configOS && it.executable.endsWith(".exe", ignoreCase = true) }
+            if (idx < 0) return null
+            return launches[idx].arguments.takeIf { it.isNotEmpty() }
         }
 
         internal fun notifyDownloadStarted(appId: Int) {
@@ -643,6 +700,9 @@ class SteamService : Service(), IChallengeUrlChanged {
 
         val familyMembers: List<Int>
             get() = instance?.familyGroupMembers ?: emptyList()
+
+        val parentalControlState: ParentalState
+            get() = instance?.parentalState ?: ParentalState.Loading
 
         val familyGroupId: Long
             get() = instance?.familyGroupId ?: 0L
@@ -951,7 +1011,11 @@ class SteamService : Service(), IChallengeUrlChanged {
                         Timber.d("resolveDlcIdsForApp appId=$appId PICS returned no app; total=$ids")
                         return ids
                     }
-                val generated = remote.keyValues.generateSteamApp()
+                val remoteKeyValues = remote.resolveAppKeyValues() ?: run {
+                    Timber.d("resolveDlcIdsForApp appId=$appId PICS returned no app data; total=$ids")
+                    return ids
+                }
+                val generated = remoteKeyValues.generateSteamApp().copy(id = appId)
                 collectFromApp(generated, fromPics, fromDepots)
 
                 // Persist so subsequent opens start with a fuller local catalog.
@@ -1639,6 +1703,19 @@ class SteamService : Service(), IChallengeUrlChanged {
         }
 
         /**
+         * Whether the parent app's own depot entry gives this depot, with content, to a DLC other
+         * than [dlcAppId]. A DLC app's record can list a depot that belongs to a sibling DLC, at a
+         * manifest the parent no longer uses (XCOM: Enemy Unknown: app 209811 lists depot 209812,
+         * which the parent assigns to DLC 209812). The parent's entry is the one the update check
+         * reads, so it has to win or the depot installs at a gid that never matches.
+         */
+        fun parentAssignsDepotToOtherDlc(parentDepot: DepotInfo?, dlcAppId: Int): Boolean {
+            if (parentDepot == null) return false
+            if (parentDepot.dlcAppId == INVALID_APP_ID || parentDepot.dlcAppId == dlcAppId) return false
+            return parentDepot.manifests.isNotEmpty() || parentDepot.encryptedManifests.isNotEmpty()
+        }
+
+        /**
          * Depots eligible for preference-flag computation: delegates to
          * [filterForDownloadableDepots] with both preference flags false
          * so arch and Steam Deck checks become no-ops. This gives us the pool from
@@ -1775,6 +1852,9 @@ class SteamService : Service(), IChallengeUrlChanged {
                         )
                     }
                     .forEach { (depotId, depot) ->
+                        // Checked against the parent's full depot list, not `map`: the owning DLC may be
+                        // unowned or unselected, and the depot still isn't this DLC's to install.
+                        if (parentAssignsDepotToOtherDlc(appInfo.depots[depotId], dlcApp.id)) return@forEach
                         // Add DLC Depots with custom object
                         map[depotId] = DepotInfo(
                             depotId = depot.depotId,
@@ -1796,13 +1876,31 @@ class SteamService : Service(), IChallengeUrlChanged {
             return map
         }
 
+        /**
+         * True when [name] is a folder below an install root. Steam app info can carry an
+         * installdir such as "." (app 3082170), which would resolve to the install root itself.
+         */
+        fun isSafeAppDirName(name: String): Boolean {
+            val segments = name.split('/', '\\').filter { it.isNotBlank() }
+            return segments.isNotEmpty() && segments.none { it.trim() == "." || it.trim() == ".." }
+        }
+
         fun getAppDirName(app: SteamApp?): String {
             // The folder name, if it got made
-            var appName = app?.config?.installDir.orEmpty()
-            if (appName.isEmpty()) {
-                appName = app?.name.orEmpty()
+            val installDir = app?.config?.installDir.orEmpty()
+            if (isSafeAppDirName(installDir)) return installDir
+            val name = app?.name.orEmpty()
+            if (isSafeAppDirName(name)) return name
+            return app?.id?.toString().orEmpty()
+        }
+
+        /** True when [dir] is one of [installRoots] or a parent of one: never a single game's folder. */
+        fun isInstallRootOrAbove(dir: File, installRoots: List<String> = allInstallPaths): Boolean {
+            val target = runCatching { dir.canonicalFile }.getOrElse { dir.absoluteFile }.toPath()
+            return installRoots.any { root ->
+                val rootPath = runCatching { File(root).canonicalFile }.getOrElse { File(root).absoluteFile }.toPath()
+                rootPath.startsWith(target)
             }
-            return appName
         }
 
         /**
@@ -1813,7 +1911,7 @@ class SteamService : Service(), IChallengeUrlChanged {
             var firstExisting: String? = null
             for (basePath in installPaths) {
                 for (name in names) {
-                    if (name.isEmpty()) continue
+                    if (!isSafeAppDirName(name)) continue
                     val path = Paths.get(basePath, name)
                     if (Files.isDirectory(path)) {
                         if (MarkerUtils.hasMarker(path.pathString, Marker.DOWNLOAD_COMPLETE_MARKER)) {
@@ -1966,7 +2064,7 @@ class SteamService : Service(), IChallengeUrlChanged {
         fun getInstalledExe(appId: Int): String {
             val appInfo = getAppInfoOf(appId) ?: return ""
 
-            val installDir = appInfo.config.installDir.ifEmpty { appInfo.name }
+            val installDir = getAppDirName(appInfo)
 
             val depots = appInfo.depots.values.filter { d ->
                 !d.sharedInstall && d.isWindowsCompatible
@@ -1974,7 +2072,7 @@ class SteamService : Service(), IChallengeUrlChanged {
             Timber.i("Depots considered: $depots")
 
             /* launch targets (lower-case) */
-            val launchTargets = appInfo.config.launch
+            val launchTargets = appInfo.config.launch.forBranch { getInstalledApp(appId)?.branch }
                 .mapNotNull { it.executable.lowercase() }.toSet() ?: emptySet()
 
             Timber.i("Launch targets from appinfo: $launchTargets")
@@ -2069,7 +2167,26 @@ class SteamService : Service(), IChallengeUrlChanged {
         fun getLaunchExecutable(appId: String, container: Container): String {
             if (container.isLaunchRealSteam || container.isLaunchBionicSteam) return "steam"
             val gameId = ContainerUtils.extractGameIdFromContainerId(appId)
+            dropMissingExecutable(gameId, container)
             return container.executablePath.ifEmpty { getInstalledExe(gameId) }
+        }
+
+        /**
+         * Clears a container executable that is not in the install dir (a shared config can name
+         * a file only its author had) so the launch falls back to auto-detection.
+         */
+        fun dropMissingExecutable(gameId: Int, container: Container) {
+            val exe = container.executablePath
+            if (exe.isEmpty() || ContainerUtils.isAbsoluteWindowsPath(exe)) return
+            // no app info (service not up yet on a cold offline launch): getAppDirPath falls back
+            // to the bare install root, where no exe can be found, so the check would wipe a valid path
+            if (getAppInfoOf(gameId) == null) return
+            val appDir = getAppDirPath(gameId)
+            if (appDir.isEmpty() || !File(appDir).isDirectory) return
+            if (File(appDir, exe.replace('\\', '/')).isFile) return
+            Timber.w("Container executable '$exe' is not under $appDir; re-detecting")
+            container.executablePath = ""
+            container.saveData()
         }
 
         suspend fun deleteApp(appId: Int): Boolean = withContext(Dispatchers.IO) {
@@ -2082,6 +2199,7 @@ class SteamService : Service(), IChallengeUrlChanged {
             val deletionLease = GameLocks.tryAcquire(appId.toString())
                 ?: return@withContext false
             try {
+            instance?.let { FossilizeManager.dropStagedPool(it.applicationContext, "steam", appId.toString()) }
             // snapshot path before marker removal (removing the marker changes resolution)
             val appInfo = getInstalledApp(appId)
             val result = if (appInfo?.isImported == true) {
@@ -2103,11 +2221,17 @@ class SteamService : Service(), IChallengeUrlChanged {
                 val appDirPath = getAppDirPath(appId)
                 val appDir = File(appDirPath)
 
-                if (appDir.exists()) {
-                    MarkerUtils.removeMarker(appDirPath, Marker.DOWNLOAD_COMPLETE_MARKER)
-                }
+                if (isInstallRootOrAbove(appDir)) {
+                    // no app info, or a folder name that points at the root: other games live here
+                    Timber.e("Refusing to delete $appDirPath for app $appId: it is an install root")
+                    false
+                } else {
+                    if (appDir.exists()) {
+                        MarkerUtils.removeMarker(appDirPath, Marker.DOWNLOAD_COMPLETE_MARKER)
+                    }
 
-                NativeTreeDelete.deleteTreeFast(File(appDirPath))
+                    NativeTreeDelete.deleteTreeFast(appDir)
+                }
             }
 
             // Remove from DB
@@ -2137,6 +2261,31 @@ class SteamService : Service(), IChallengeUrlChanged {
             } finally {
                 deletionLease.close()
             }
+        }
+
+        /**
+         * Stops an update, verify or DLC download of an installed game and keeps the game: the
+         * complete marker stays, and the download record goes so the run is not offered as a resume.
+         */
+        suspend fun cancelDownloadKeepingGame(appId: Int) = withContext(Dispatchers.IO) {
+            val downloadInfo = getAppDownloadInfo(appId)
+            downloadInfo?.cancel()
+            downloadInfo?.awaitCompletion()
+            removeDownloadJob(appId)
+            workshopPausedApps.remove(appId)
+            instance?.appDao?.setWorkshopDownloadPending(appId, false)
+            instance?.applicationContext?.let { context ->
+                GameDownloadService.removeDownload(context, GameSource.STEAM, appId.toString())
+            }
+            instance?.downloadingAppInfoDao?.deleteApp(appId)
+            PrefManager.clearSteamDownloadMode(appId)
+            // The interrupted run may have put original Steam DLLs back, so the next launch
+            // must patch again, as it does after a finished run.
+            val appDirPath = getAppDirPath(appId)
+            MarkerUtils.removeMarker(appDirPath, Marker.STEAM_DLL_REPLACED)
+            MarkerUtils.removeMarker(appDirPath, Marker.STEAM_COLDCLIENT_USED)
+            MarkerUtils.removeMarker(appDirPath, Marker.STEAM_CEG_WRAPPED)
+            downloadInfo?.clearPersistedBytesDownloaded(appDirPath)
         }
 
         /**
@@ -2995,6 +3144,7 @@ class SteamService : Service(), IChallengeUrlChanged {
                         // Remove the job here — Play button becomes visible after this
                         removeDownloadJob(appId)
                         PluviaApp.events.emit(AndroidEvent.LibraryInstallStatusChanged(appId, GameSource.STEAM))
+                        instance?.let { GameFileDetection.ensureForInstall(it.applicationContext, GameSource.STEAM, appId) }
 
                         // Remove the downloading app info (and the recorded mode with it)
                         instance?.downloadingAppInfoDao?.deleteApp(appId)
@@ -3136,6 +3286,7 @@ class SteamService : Service(), IChallengeUrlChanged {
                                 PluviaApp.events.emit(AndroidEvent.PostInstallSyncStatusChanged(appId, false))
                             }
                         }
+                        FossilizeManager.downloadPoolDuringInstall(svc.applicationContext, downloadInfo, containerId, "steam", appId.toString())
                     } else {
                         Timber.d("Skipped container creation Lossless Scaling")
                         PluviaApp.events.emit(AndroidEvent.PostInstallSyncStatusChanged(appId, false))
@@ -3147,16 +3298,20 @@ class SteamService : Service(), IChallengeUrlChanged {
 
         fun getWindowsLaunchInfos(appId: Int): List<LaunchInfo> {
             return getAppInfoOf(appId)?.let { appInfo ->
-                appInfo.config.launch.filter { launchInfo ->
-                    // since configOS was unreliable and configArch was even more unreliable
-                    launchInfo.executable.endsWith(".exe", ignoreCase = true)
-                }
+                // by file type, since configOS was unreliable and configArch was even more unreliable
+                appInfo.config.launch.windowsLaunchEntries { getInstalledApp(appId)?.branch }
             }.orEmpty()
         }
 
         suspend fun notifyRunningProcesses(vararg gameProcesses: GameProcessInfo) = withContext(Dispatchers.IO) {
             instance?.let { steamInstance ->
                 if (isConnected) {
+                    val currentUserSteamId = userSteamId
+                    if (currentUserSteamId == null) {
+                        Timber.w("Skipping running-process notification because the Steam user ID is unavailable")
+                        return@withContext
+                    }
+
                     val gamesPlayed = gameProcesses.mapNotNull { gameProcess ->
                         getAppInfoOf(gameProcess.appId)?.let { appInfo ->
                             getPkgInfoOf(gameProcess.appId)?.let { pkgInfo ->
@@ -3167,7 +3322,7 @@ class SteamService : Service(), IChallengeUrlChanged {
                                         ?: gameProcess.processes.firstOrNull()?.processId
                                         ?: 0
 
-                                    val userAccountId = userSteamId!!.accountID.toInt()
+                                    val userAccountId = currentUserSteamId.accountID.toInt()
                                     val preferredLender = instance?.preferredLenderByAppId?.get(gameProcess.appId)
                                         ?: PrefManager.preferredFamilyLenders[gameProcess.appId]
                                     val preferredAccountId = preferredLender?.let { SteamID(it).accountID.toInt() }
@@ -3219,6 +3374,63 @@ class SteamService : Service(), IChallengeUrlChanged {
             }
         }
 
+        /** How long the game can stay suspended before Steam is told it is no longer being played. */
+        private const val SUSPENDED_GAME_TIMEOUT_MS = 60_000L
+
+        private var suspendTimer: Job? = null
+
+        /** True while Steam is told nothing is being played because the game stayed suspended. */
+        @Volatile
+        private var playtimePaused = false
+
+        /**
+         * Called when the game processes are suspended, for example in the background, with the screen off
+         * or in the in-game menu. If they are still suspended after [SUSPENDED_GAME_TIMEOUT_MS], Steam is told
+         * the game is no longer being played, so the suspended time does not count as playtime.
+         */
+        @JvmStatic
+        fun onGameProcessesSuspended() {
+            val game = ActiveGameRegistry.get() ?: return
+            if (suspendTimer?.isActive == true || playtimePaused) return
+            suspendTimer = instance?.scope?.launch {
+                delay(SUSPENDED_GAME_TIMEOUT_MS)
+                if (ActiveGameRegistry.get() !== game) return@launch
+                playtimePaused = true
+                Timber.i(
+                    "Game suspended for %d s, telling Steam appId=%d is no longer being played",
+                    SUSPENDED_GAME_TIMEOUT_MS / 1000,
+                    game.appId,
+                )
+                notifyRunningProcesses()
+            }
+        }
+
+        /** Called when the game processes resume; tells Steam the game is being played again if needed. */
+        @JvmStatic
+        fun onGameProcessesResumed() {
+            val timer = suspendTimer
+            suspendTimer = null
+            instance?.scope?.launch {
+                // A countdown that already fired sends its update first, so the game is announced last
+                timer?.cancelAndJoin()
+                if (!playtimePaused) return@launch
+                playtimePaused = false
+                val game = ActiveGameRegistry.get() ?: return@launch
+                Timber.i("Game resumed, telling Steam appId=%d is being played again", game.appId)
+                notifyRunningProcesses(game)
+            }
+        }
+
+        /**
+         * Called when the game exits. Exiting doesn't resume the processes, so without this a countdown or a
+         * paused playtime would carry over to the next game.
+         */
+        fun clearSuspendedGameState() {
+            suspendTimer?.cancel()
+            suspendTimer = null
+            playtimePaused = false
+        }
+
         fun beginLaunchApp(
             appId: Int,
             parentScope: CoroutineScope = CoroutineScope(Dispatchers.IO),
@@ -3227,6 +3439,8 @@ class SteamService : Service(), IChallengeUrlChanged {
             prefixToPath: (String) -> String,
             isOffline: Boolean = false,
             onProgress: ((message: String, progress: Float) -> Unit)? = null,
+            // html5 leveldb-backed titles opt in; see SteamAutoCloud.syncUserFiles.
+            chromiumProfileSync: Boolean = false,
         ): Deferred<PostSyncInfo> = parentScope.asyncIsolated {
             if (app.gamenative.ex.tools.ProviderCloudPolicy.localSavesOnly(appId)) {
                 return@asyncIsolated PostSyncInfo(SyncResult.UpToDate)
@@ -3262,6 +3476,7 @@ class SteamService : Service(), IChallengeUrlChanged {
                                             parentScope = parentScope,
                                             prefixToPath = prefixToPath,
                                             onProgress = onProgress,
+                                            chromiumProfileSync = chromiumProfileSync,
                                         ).await()
 
                                         postSyncInfo?.let { info ->
@@ -3381,7 +3596,7 @@ class SteamService : Service(), IChallengeUrlChanged {
             }
         }
 
-        suspend fun closeApp(context: Context, appId: Int, isOffline: Boolean, prefixToPath: (String) -> String) = withContext(Dispatchers.IO) {
+        suspend fun closeApp(context: Context, appId: Int, isOffline: Boolean, chromiumProfileSync: Boolean = false, prefixToPath: (String) -> String) = withContext(Dispatchers.IO) {
             async {
                 if (app.gamenative.ex.tools.ProviderCloudPolicy.localSavesOnly(appId)) return@async
                 if (isOffline || !isConnected) {
@@ -3415,6 +3630,7 @@ class SteamService : Service(), IChallengeUrlChanged {
                                                 steamCloud = steamCloud,
                                                 parentScope = this,
                                                 prefixToPath = prefixToPath,
+                                                chromiumProfileSync = chromiumProfileSync,
                                             ).await()
 
                                             steamCloud.signalAppExitSyncDone(
@@ -3792,7 +4008,8 @@ class SteamService : Service(), IChallengeUrlChanged {
         // Add helper to detect if any downloads or cloud sync are in progress
         fun hasActiveOperations(): Boolean {
             val anySyncInProgress = syncInProgressApps.values.any { it.get() }
-            return anySyncInProgress || downloadJobs.values.any { it.getProgress() < 1f }
+            return anySyncInProgress || downloadJobs.values.any { it.getProgress() < 1f } ||
+                PendingSaveUploads.has(GameSource.STEAM)
         }
 
         // Should service auto-stop when idle (backgrounded)?
@@ -3972,7 +4189,19 @@ class SteamService : Service(), IChallengeUrlChanged {
             }
         }
 
-        suspend fun generateAchievements(appId: Int, configDirectory: String) {
+        // null when offline or the request fails.
+        suspend fun fetchUserStatsForApp(appId: Int): UserStatsCallback? {
+            val service = instance ?: return null
+            val steamUser = service._steamUser ?: return null
+            val steamId = steamUser.steamID ?: return null
+            val handler = service._steamUserStats ?: return null
+            return runCatching { handler.getUserStats(appId, steamId).await() }
+                .onFailure { Timber.tag("SteamService").w(it, "fetchUserStatsForApp failed for appId=$appId") }
+                .getOrNull()
+        }
+
+        // seedDirs: where the earned state is seeded; null = every GSE save dir (wine).
+        suspend fun generateAchievements(appId: Int, configDirectory: String, seedDirs: List<File>? = null) {
             val steamUser = instance!!._steamUser!!
             val userStats = instance?._steamUserStats!!.getUserStats(appId, steamUser.steamID!!).await()
             val schemaArray = userStats.schema.toByteArray()
@@ -3995,13 +4224,56 @@ class SteamService : Service(), IChallengeUrlChanged {
 
             // Seed the GSE Saves file with the real earned state from Steam to avoid re-trigger notifications
             val context = instance!!.applicationContext
-            val gseDirs = getGseSaveDirs(context, appId)
-            seedGseSaveAchievements(gseDirs, result.achievements)
+            val gseDirs = seedDirs ?: getGseSaveDirs(context, appId)
+            seedGseSaveAchievements(gseDirs, result.achievements, achievementResetTimes(userStats, nameToBlockBit))
+        }
+
+        // unlockTime[] survives a reset; only stats[].statValue is live. timestamp set + live bit clear = reset.
+        // returns name -> the discarded unlock time.
+        internal fun achievementResetTimes(
+            userStats: UserStatsCallback,
+            nameToBlockBit: Map<String, Pair<Int, Int>>,
+        ): Map<String, Long> {
+            val liveStats = userStats.stats.associate { it.statId to it.statValue }
+            val blocks = userStats.achievementBlocks.associateBy { it.achievementId }
+            val resets = mutableMapOf<String, Long>()
+            for ((name, blockBit) in nameToBlockBit) {
+                val (blockId, bitIndex) = blockBit
+                val live = liveStats[blockId] ?: 0
+                val unlockTime = blocks[blockId]?.unlockTime?.getOrNull(bitIndex) ?: 0
+                if (unlockTime > 0 && (live and (1 shl bitIndex)) == 0) resets[name] = unlockTime.toLong()
+            }
+            return resets
+        }
+
+        // a newer local unlock was earned again after the reset.
+        internal fun isPreResetUnlock(localTime: Long, resetAt: Long?): Boolean = resetAt != null && localTime <= resetAt
+
+        // filtered here, not only at launch: an offline launch skips seeding and reaches this with the stale flag on disk.
+        internal fun achievementPushBitmasks(
+            userStats: UserStatsCallback,
+            nameToBlockBit: Map<String, Pair<Int, Int>>,
+            localUnlocks: Map<String, Long>,
+        ): Map<Int, Int> {
+            val blockIds = nameToBlockBit.values.mapTo(HashSet()) { it.first }
+            val bitmasks = userStats.stats.filter { it.statId in blockIds }.associateTo(mutableMapOf()) { it.statId to it.statValue }
+            val resets = achievementResetTimes(userStats, nameToBlockBit)
+            for ((name, localTime) in localUnlocks) {
+                if (isPreResetUnlock(localTime, resets[name])) continue
+                val (blockId, bitIndex) = nameToBlockBit[name] ?: continue
+                bitmasks[blockId] = bitmasks.getOrDefault(blockId, 0) or (1 shl bitIndex)
+            }
+            return bitmasks
         }
 
         // Seed the GSE achievements file to ensure that we don't get early unlock triggers (Games such as Brotato do re-triggers on launch).
         // merges results with ones from Steam Servers so we don't overwrite offline achievements.
-        private fun seedGseSaveAchievements(dirs: List<File>, achievements: List<app.gamenative.statsgen.Achievement>) {
+        // resets: name -> unlock time Steam discarded; a pre-reset local flag is cleared, not merged.
+        private fun seedGseSaveAchievements(
+            dirs: List<File>,
+            achievements: List<app.gamenative.statsgen.Achievement>,
+            resets: Map<String, Long>,
+        ) {
             if (achievements.isEmpty()) return
             for (dir in dirs) {
                 try {
@@ -4024,10 +4296,11 @@ class SteamService : Service(), IChallengeUrlChanged {
                         val existing = if (merged.has(ach.name)) merged.getJSONObject(ach.name) else JSONObject()
                         val localEarned = existing.optBoolean("earned", false)
                         val steamEarned = ach.unlocked ?: false
-                        val earned = localEarned || steamEarned
                         val localTime = existing.optLong("earned_time", 0L)
                         val steamTime = (ach.unlockTimestamp ?: 0).toLong()
-                        val earnedTime = maxOf(localTime, steamTime)
+                        val preReset = !steamEarned && isPreResetUnlock(localTime, resets[ach.name])
+                        val earned = !preReset && (localEarned || steamEarned)
+                        val earnedTime = if (preReset) 0L else maxOf(localTime, steamTime)
                         existing.put("earned", earned)
                         existing.put("earned_time", earnedTime)
                         merged.put(ach.name, existing)
@@ -4063,10 +4336,11 @@ class SteamService : Service(), IChallengeUrlChanged {
          * Scans GSE save directories for unlocked achievements and a stats directory.
          * Shared by [syncAchievementsFromGoldberg] and [AchievementWatcher].
          *
-         * @return pair of (unlocked achievement names, first stats directory found or null)
+         * @return pair of (unlocked achievement name -> earned_time, first stats directory found or null).
+         * the same achievement can sit in both GSE save locations; the newest earned_time wins.
          */
-        fun collectGseUnlocksAndStats(gseDirs: List<File>): Pair<Set<String>, File?> {
-            val unlocked = mutableSetOf<String>()
+        fun collectGseUnlocksAndStats(gseDirs: List<File>): Pair<Map<String, Long>, File?> {
+            val unlocked = mutableMapOf<String, Long>()
             var statsDir: File? = null
             for (dir in gseDirs) {
                 val achFile = File(dir, "achievements.json")
@@ -4076,7 +4350,7 @@ class SteamService : Service(), IChallengeUrlChanged {
                         for (name in json.keys()) {
                             val entry = json.optJSONObject(name) ?: continue
                             if (entry.optBoolean("earned", false)) {
-                                unlocked.add(name)
+                                unlocked[name] = maxOf(unlocked[name] ?: 0L, entry.optLong("earned_time", 0L))
                             }
                         }
                     } catch (e: Exception) {
@@ -4092,7 +4366,7 @@ class SteamService : Service(), IChallengeUrlChanged {
         }
 
         suspend fun syncAchievementsFromGoldberg(context: Context, appId: Int) {
-            val gseSaveDirs = getGseSaveDirs(context, appId).filter { it.isDirectory }
+            val gseSaveDirs = achievementSaveDirs(context, appId).filter { it.isDirectory }
             if (gseSaveDirs.isEmpty()) {
                 Timber.d("No GSE save directory found for appId=$appId")
                 return
@@ -4137,13 +4411,39 @@ class SteamService : Service(), IChallengeUrlChanged {
                 return coldclientSettings.absolutePath
             }
 
+            // html5 containers have neither; Html5AchievementSeed generates the mapping here instead.
+            // without this the close-time sync can't find it and never pushes html5 unlocks.
+            if (container.runtime == Container.RUNTIME_WEBVIEW) {
+                html5SaveDirs(context, appId).map { gseSteamSettingsDir(it) }
+                    .firstOrNull { File(it, "achievement_name_to_block.json").exists() }
+                    ?.let { return it.absolutePath }
+            }
+
             return null
+        }
+
+        // steam_settings for titles with no game-side one (html5). NOT the GSE saves dir itself:
+        // generateAchievements writes its schema as achievements.json, which would overwrite the
+        // earned-state achievements.json GSE keeps there.
+        fun gseSteamSettingsDir(gseDir: File): File = File(gseDir, "steam_settings")
+
+        // html5 save dirs, home first. the userdata dir is home because every launch's
+        // migrateGSESavesToSteamUserdata moves the GSE Saves dir into it.
+        fun html5SaveDirs(context: Context, appId: Int): List<File> = getGseSaveDirs(context, appId).asReversed()
+
+        // the order the close-time sync reads stats in (first dir with stats wins): home first for html5, as its
+        // seed and bridge use; wine keeps GSE Saves first.
+        private fun achievementSaveDirs(context: Context, appId: Int): List<File> {
+            val webView = runCatching {
+                ContainerUtils.getContainer(context, "STEAM_$appId").runtime == Container.RUNTIME_WEBVIEW
+            }.getOrDefault(false)
+            return if (webView) html5SaveDirs(context, appId) else getGseSaveDirs(context, appId)
         }
 
         suspend fun storeAchievementUnlocks(
             appId: Int,
             configDirectory: String,
-            unlockedNames: Set<String>,
+            unlocked: Map<String, Long>,
             gseStatsDir: File
         ): Result<Unit> = runCatching {
             val steamUser = instance!!._steamUser!!
@@ -4156,7 +4456,7 @@ class SteamService : Service(), IChallengeUrlChanged {
 
             // Build achievement name-to-block mapping from on-disk file
             val mappingFile = File(configDirectory, "achievement_name_to_block.json")
-            if (mappingFile.exists() && unlockedNames.isNotEmpty()) {
+            if (mappingFile.exists() && unlocked.isNotEmpty()) {
                 val mappingJson = JSONObject(mappingFile.readText(Charsets.UTF_8))
                 val nameToBlockBit = mutableMapOf<String, Pair<Int, Int>>()
                 for (key in mappingJson.keys()) {
@@ -4166,24 +4466,7 @@ class SteamService : Service(), IChallengeUrlChanged {
                     }
                 }
 
-                // Seed with current achievement bitmasks from server
-                for (block in userStats.achievementBlocks ?: emptyList()) {
-                    val blockId = (block.achievementId as? Number)?.toInt() ?: continue
-                    var bitmask = 0
-                    val unlockTimes = block.unlockTime ?: emptyList()
-                    for (i in unlockTimes.indices) {
-                        val t = unlockTimes[i]
-                        if ((t as? Number)?.toLong() != 0L) bitmask = bitmask or (1 shl i)
-                    }
-                    allStats[blockId] = bitmask
-                }
-
-                // Merge in newly unlocked achievements
-                for (name in unlockedNames) {
-                    val (blockId, bitIndex) = nameToBlockBit[name] ?: continue
-                    val current = allStats.getOrDefault(blockId, 0)
-                    allStats[blockId] = current or (1 shl bitIndex)
-                }
+                allStats.putAll(achievementPushBitmasks(userStats, nameToBlockBit, unlocked))
             }
 
             // Merge GSE stat files using schema from getUserStats for name->id mapping
@@ -4391,6 +4674,7 @@ class SteamService : Service(), IChallengeUrlChanged {
 
             _unifiedFriends = SteamUnifiedFriends(this)
             _steamFamilyGroups = steamClient!!.getHandler<SteamUnifiedMessages>()!!.createService<FamilyGroups>()
+            _steamParental = steamClient!!.getHandler<SteamUnifiedMessages>()!!.createService<Parental>()
             _steamPlayer = steamClient!!.getHandler<SteamUnifiedMessages>()!!.createService<Player>()
 
             // subscribe to the callbacks we are interested in
@@ -4542,6 +4826,11 @@ class SteamService : Service(), IChallengeUrlChanged {
 
         _unifiedFriends?.close()
         _unifiedFriends = null
+        _steamFamilyGroups = null
+        _steamParental = null
+
+        familyGroupMembers.clear()
+        parentalState = ParentalState.Loading
 
         reconnectJob?.cancel()
         offlineAchievementSyncJob?.cancel()
@@ -4733,6 +5022,8 @@ class SteamService : Service(), IChallengeUrlChanged {
 
                 // Request family share info if we have a familyGroupId.
                 // Set id synchronously so UI can observe hydration before the RPC finishes.
+                // null = the family group lookup failed, so the role is unknown
+                val isChildMember = CompletableDeferred<Boolean?>()
                 if (callback.familyGroupId != 0L) {
                     setFamilyGroupId(callback.familyGroupId)
                     scope.launch {
@@ -4756,11 +5047,20 @@ class SteamService : Service(), IChallengeUrlChanged {
                                 val accountID = steamId.accountID.toInt()
                                 familyGroupMembers.add(accountID)
                             }
+
+                            val ownSteamId = steamClient?.steamID?.convertToUInt64()
+                            isChildMember.complete(
+                                response.membersList.any { member ->
+                                    member.steamid == ownSteamId &&
+                                        member.role == SteammessagesFamilygroupsSteamclient.EFamilyGroupRole.k_EFamilyGroupRole_Child
+                                },
+                            )
                         }
 
                         refreshFamilyPreferredCopyData()
-                    }
+                    }.invokeOnCompletion { isChildMember.complete(null) }
                 } else {
+                    isChildMember.complete(false)
                     setFamilyGroupId(0L)
                     familyGroupMembers.clear()
                     familyAppOwnerSteamIds.clear()
@@ -4768,6 +5068,49 @@ class SteamService : Service(), IChallengeUrlChanged {
                     preferredLenderByAppId.clear()
                     familyMemberNames.clear()
                     bumpFamilyPreferredCopyDataVersion()
+                }
+
+                // fetch parental controls to restrict visible games
+                scope.launch {
+                    val sessionSteamId = steamClient?.steamID ?: return@launch
+                    val request = SteammessagesParentalSteamclient.CParental_GetParentalSettings_Request.newBuilder().apply {
+                        steamid = sessionSteamId.convertToUInt64()
+                    }.build()
+
+                    val parental = _steamParental ?: return@launch
+                    parental.getParentalSettings(request).await().let {
+                        // verify session is still the same after await
+                        if (steamClient?.steamID != sessionSteamId) return@launch
+
+                        if (it.result != EResult.OK) {
+                            Timber.w("Failed to load parental settings.")
+                            return@launch
+                        }
+
+                        val settings = it.body.settings
+                        val isChild = isChildMember.await()
+                        if (steamClient?.steamID != sessionSteamId) return@launch
+                        if (isChild == null) {
+                            Timber.w("Family role unknown, parental state left as it was.")
+                            return@launch
+                        }
+
+                        if (!ParentalState.restrictsLibrary(isChild, settings.isEnabled, settings.enabledFeatures)) {
+                            Timber.i("Parental controls not restricting the library (child=$isChild, enabled=${settings.isEnabled}, features=${settings.enabledFeatures}).")
+                            parentalState = ParentalState.Unrestricted
+                            PrefManager.parentalAllowedAppIds = null
+                        } else {
+                            val allowed = (settings.applistBaseList + settings.applistCustomList)
+                                .filter { app -> app.isAllowed }
+                                .map { app -> app.appid }
+                                .toSet()
+
+                            parentalState = ParentalState.Restricted(allowed)
+                            PrefManager.parentalAllowedAppIds = allowed
+                            Timber.i("Parental controls: ${allowed.size} allowed apps.")
+                        }
+                        PluviaApp.events.emit(AndroidEvent.AllowedAppsLoaded)
+                    }
                 }
 
                 picsChangesCheckerJob = continuousPICSChangesChecker()
@@ -4780,7 +5123,7 @@ class SteamService : Service(), IChallengeUrlChanged {
                 if (activeGame != null) {
                     Timber.i("Re-sending active game session for appId=%d after Steam reconnect", activeGame.appId)
                     scope.launch {
-                        notifyRunningProcesses(activeGame)
+                        if (!playtimePaused) notifyRunningProcesses(activeGame)
                     }
                 } else {
                     Timber.d("No active game session to re-send after Steam reconnect")
@@ -5340,6 +5683,49 @@ class SteamService : Service(), IChallengeUrlChanged {
     /**
      * A buffered flow to parse so many PICS requests in a given moment.
      */
+    /** Caps concurrent appinfo downloads while a PICS batch is resolved. */
+    private val appInfoHttpLimiter = Semaphore(8)
+
+    /** Builds the row for one PICS app result, or null when it is unchanged or has no data yet. */
+    private suspend fun resolvePicsApp(app: PICSProductInfo): SteamApp? {
+        val appFromDb = appDao.findApp(app.id)
+        val packageId = appFromDb?.packageId ?: INVALID_PKG_ID
+        val packageFromDb = if (packageId != INVALID_PKG_ID) licenseDao.findLicense(packageId) else null
+        val ownerAccountId = packageFromDb?.ownerAccountId ?: emptyList()
+
+        // Apps with -1 for the ownerAccountId should be added.
+        //  This can help with friend game names.
+
+        // TODO maybe apps with -1 for the ownerAccountId can be stripped with necessities and name.
+
+        val ufsParseVersionOutdated = appFromDb != null && appFromDb.ufsParseVersion < CURRENT_UFS_PARSE_VERSION
+
+        return if (app.changeNumber != appFromDb?.lastChangeNumber || ufsParseVersionOutdated) {
+            // Steam serves large app info over HTTP with an empty inline buffer. An empty
+            // KeyValue would otherwise generate a row with INVALID_APP_ID and overwrite the
+            // previous one, leaving this app as a hidden type-0 stub. Skip it instead and let
+            // the next sync retry; keep the row keyed by the app we asked for.
+            val keyValues = app.resolveAppKeyValues() ?: return null
+            val newApp = keyValues.generateSteamApp().copy(
+                id = app.id,
+                packageId = packageId,
+                ownerAccountId = ownerAccountId,
+                receivedPICS = true,
+                lastChangeNumber = app.changeNumber,
+                licenseFlags = packageFromDb?.licenseFlags ?: EnumSet.noneOf(ELicenseFlags::class.java),
+            )
+            val ufsPathLogicOutdated = appFromDb != null && appFromDb.ufsParseVersion < UFS_PATH_LOGIC_PARSE_VERSION
+            if (ufsPathLogicOutdated && newApp.ufs.saveFilePatterns.any { it.uploadRoot != it.root || it.uploadPath != it.path }) {
+                // UFS path logic changed and this app has rootoverrides: store 0 to force one
+                // full cloud query while preserving the local sync snapshot.
+                changeNumbersDao.insert(app.id, 0L)
+            }
+            newApp
+        } else {
+            null
+        }
+    }
+
     private fun continuousPICSGetProductInfo(): Job = scope.launch {
         // Launch both coroutines within this parent job
         launch {
@@ -5367,36 +5753,11 @@ class SteamService : Service(), IChallengeUrlChanged {
                             )
 
                             ensureActive()
-                            val steamAppsMap = picsCallback.apps.values.mapNotNull { app ->
-                                val appFromDb = appDao.findApp(app.id)
-                                val packageId = appFromDb?.packageId ?: INVALID_PKG_ID
-                                val packageFromDb = if (packageId != INVALID_PKG_ID) licenseDao.findLicense(packageId) else null
-                                val ownerAccountId = packageFromDb?.ownerAccountId ?: emptyList()
-
-                                // Apps with -1 for the ownerAccountId should be added.
-                                //  This can help with friend game names.
-
-                                // TODO maybe apps with -1 for the ownerAccountId can be stripped with necessities and name.
-
-                                val ufsParseVersionOutdated = appFromDb != null && appFromDb.ufsParseVersion < CURRENT_UFS_PARSE_VERSION
-
-                                if (app.changeNumber != appFromDb?.lastChangeNumber || ufsParseVersionOutdated) {
-                                    val newApp = app.keyValues.generateSteamApp().copy(
-                                        packageId = packageId,
-                                        ownerAccountId = ownerAccountId,
-                                        receivedPICS = true,
-                                        lastChangeNumber = app.changeNumber,
-                                        licenseFlags = packageFromDb?.licenseFlags ?: EnumSet.noneOf(ELicenseFlags::class.java),
-                                    )
-                                    if (ufsParseVersionOutdated && newApp.ufs.saveFilePatterns.any { it.uploadRoot != it.root || it.uploadPath != it.path }) {
-                                        // UFS path logic changed and this app has rootoverrides: store 0 to force one
-                                        // full cloud query while preserving the local sync snapshot.
-                                        changeNumbersDao.insert(app.id, 0L)
-                                    }
-                                    newApp
-                                } else {
-                                    null
-                                }
+                            // Resolved concurrently: most results now need an HTTP round trip each.
+                            val steamAppsMap = coroutineScope {
+                                picsCallback.apps.values.map { app ->
+                                    async { appInfoHttpLimiter.withPermit { resolvePicsApp(app) } }
+                                }.awaitAll().filterNotNull()
                             }
 
                             if (steamAppsMap.isNotEmpty()) {

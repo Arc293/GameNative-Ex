@@ -28,6 +28,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.lifecycleScope
+import app.gamenative.ui.component.LastInput
+import app.gamenative.html5.host.PAUSE_MEDIA_JS
+import app.gamenative.html5.host.RESUME_MEDIA_JS
 import coil.ImageLoader
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
@@ -56,7 +59,10 @@ import app.gamenative.data.GameSource
 import app.gamenative.powercontrol.PowerManager
 import app.gamenative.utils.ContainerUtils
 import app.gamenative.utils.IconDecoder
+import app.gamenative.service.cloud.PendingSaveUploads
+import app.gamenative.service.cloud.SaveUploadService
 import app.gamenative.utils.IntentLaunchManager
+import app.gamenative.utils.LauncherOrientation
 import app.gamenative.utils.LocaleHelper
 import app.gamenative.ui.util.SnackbarManager
 import com.posthog.PostHog
@@ -79,6 +85,8 @@ import timber.log.Timber
 class MainActivity : ComponentActivity() {
     companion object {
         private val nxmIntentMutex = Mutex()
+
+        private const val IMAGE_LOAD_PARALLELISM = 16
 
         private var totalIndex = 0
 
@@ -152,6 +160,34 @@ class MainActivity : ComponentActivity() {
         startOrientator()
     }
 
+    /**
+     * Rotate button in the System menu: memory of the launcher orientation lives here so
+     * the sensor orientator, game requests and the button all share one code path.
+     * The ring starts one quarter turn after the device's natural orientation and ends on
+     * auto, so the first press always turns the picture and every press changes the state.
+     */
+    private val onRotateLauncherOrientation: (AndroidEvent.RotateLauncherOrientation) -> Unit = {
+        if (isHeadset(this)) {
+            Timber.d("RotateLauncherOrientation ignored: headset keeps a fixed landscape projection")
+        } else {
+            val next = LauncherOrientation.nextState(
+                LauncherOrientation.stored(),
+                LauncherOrientation.naturalPortrait(this),
+                LauncherOrientation.currentlyPortrait(this),
+            )
+            LauncherOrientation.store(next)
+
+            // Apply the choice immediately rather than relying on setOrientationTo alone: it
+            // also carries the in-game allowed-orientation math, which would ignore the press
+            // whenever the last orientation request was not the launcher's auto set.
+            val target = LauncherOrientation.launcherTarget()
+            if (requestedOrientation != target) {
+                requestedOrientation = target
+            }
+            setOrientationTo(currentOrientationChangeValue, availableOrientations)
+        }
+    }
+
     private val onEndProcess: (AndroidEvent.EndProcess) -> Unit = {
         finishAndRemoveTask()
     }
@@ -217,8 +253,11 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        // Restore the orientation picked with the System menu rotate button.
+        LauncherOrientation.applyStored(this)
+
         // stale keepAlive from a prior crash/swipe — no container is actually running
-        if (SteamService.keepAlive && PluviaApp.xEnvironment == null) {
+        if (SteamService.keepAlive && PluviaApp.xEnvironment == null && PluviaApp.activeWebView == null) {
             Timber.w("onCreate: clearing stale keepAlive — no container running")
             PluviaApp.shutdownEnvironment()
         }
@@ -235,12 +274,15 @@ class MainActivity : ComponentActivity() {
 
         handleLaunchIntent(intent)
 
+        SaveUploadService.resume(this)
+
         // Prevent device from sleeping while app is open
         AppUtils.keepScreenOn(this)
 
         // startOrientator() // causes memory leak since activity restarted every orientation change
         PluviaApp.events.on<AndroidEvent.SetSystemUIVisibility, Unit>(onSetSystemUi)
         PluviaApp.events.on<AndroidEvent.StartOrientator, Unit>(onStartOrientator)
+        PluviaApp.events.on<AndroidEvent.RotateLauncherOrientation, Unit>(onRotateLauncherOrientation)
         PluviaApp.events.on<AndroidEvent.SetAllowedOrientation, Unit>(onSetAllowedOrientation)
         PluviaApp.events.on<AndroidEvent.EndProcess, Unit>(onEndProcess)
 
@@ -277,6 +319,9 @@ class MainActivity : ComponentActivity() {
                     .memoryCache(memoryCache)
                     .diskCachePolicy(CachePolicy.ENABLED)
                     .diskCache(diskCache)
+                    // Coil's default is Dispatchers.IO itself: a library full of slow image downloads took all
+                    // 64 of its threads, and every other IO call in the app waited behind them.
+                    .dispatcher(Dispatchers.IO.limitedParallelism(IMAGE_LOAD_PARALLELISM))
                     .components {
                         // serve cached images when device has no internet
                         add(Interceptor { chain ->
@@ -358,7 +403,7 @@ class MainActivity : ComponentActivity() {
         }
         Timber.d("[IntentLaunch]: handleLaunchIntent called with action=${intent.action}, isNewIntent=$isNewIntent")
         try {
-            val launchRequest = IntentLaunchManager.parseLaunchIntent(intent)
+            val launchRequest = IntentLaunchManager.parseLaunchIntent(intent, applicationContext)
             if (launchRequest != null) {
                 Timber.d("[IntentLaunch]: Received external launch intent for app ${launchRequest.appId}")
 
@@ -371,7 +416,7 @@ class MainActivity : ComponentActivity() {
                         IntentLaunchManager.applyTemporaryConfigOverride(this, launchRequest.appId, config)
                     }
                     lifecycleScope.launch {
-                        PluviaApp.events.emit(AndroidEvent.ExternalGameLaunch(launchRequest.appId))
+                        PluviaApp.events.emit(AndroidEvent.ExternalGameLaunch(launchRequest.appId, launchRequest.execArgs))
                     }
                 } else {
                     // cold start — store as pending, PluviaMain consumes when UI is ready
@@ -474,6 +519,7 @@ class MainActivity : ComponentActivity() {
 
         PluviaApp.events.off<AndroidEvent.SetSystemUIVisibility, Unit>(onSetSystemUi)
         PluviaApp.events.off<AndroidEvent.StartOrientator, Unit>(onStartOrientator)
+        PluviaApp.events.off<AndroidEvent.RotateLauncherOrientation, Unit>(onRotateLauncherOrientation)
         PluviaApp.events.off<AndroidEvent.SetAllowedOrientation, Unit>(onSetAllowedOrientation)
         PluviaApp.events.off<AndroidEvent.EndProcess, Unit>(onEndProcess)
 
@@ -485,18 +531,20 @@ class MainActivity : ComponentActivity() {
             isChangingConfigurations,
         )
 
-        if (SteamService.isConnected && !SteamService.isLoggedIn && !isChangingConfigurations && !SteamService.keepAlive) {
+        if (SteamService.isConnected && !SteamService.isLoggedIn && !isChangingConfigurations && !SteamService.keepAlive &&
+            !PendingSaveUploads.has(GameSource.STEAM)
+        ) {
             Timber.i("Stopping Steam Service")
             SteamService.stop()
         }
 
-        if (GOGService.isRunning && !isChangingConfigurations) {
+        // A download or sync outlives the activity, as it does when the task is removed.
+        if (GOGService.isRunning && !isChangingConfigurations && !GOGService.hasActiveOperations()) {
             Timber.i("Stopping GOG Service")
             GOGService.stop()
         }
 
-        // Stop EpicService when app is destroyed (unless config change)
-        if (EpicService.isRunning && !isChangingConfigurations) {
+        if (EpicService.isRunning && !isChangingConfigurations && !EpicService.hasActiveOperations()) {
             Timber.i("Stopping EpicService - app destroyed")
             EpicService.stop()
         }
@@ -508,7 +556,7 @@ class MainActivity : ComponentActivity() {
             Timber.d("Skipping game %s because suspend policy state is not initialized", action)
             return false
         }
-        if (PluviaApp.xEnvironment == null) {
+        if (PluviaApp.xEnvironment == null && PluviaApp.activeWebView == null) {
             Timber.d("Skipping game %s because xEnvironment is not ready", action)
             return false
         }
@@ -548,6 +596,12 @@ class MainActivity : ComponentActivity() {
                 }
                 else -> {
                     PluviaApp.xEnvironment?.onResume()
+                    // RESUME_MEDIA_JS needs live JS, so it MUST follow webView.onResume().
+                    PluviaApp.activeWebView?.let { webView ->
+                        runCatching { webView.onResume() }.onFailure { Timber.w(it, "webView.onResume failed") }
+                        webView.evaluateJavascript(RESUME_MEDIA_JS, null)
+                        SteamService.onGameProcessesResumed()
+                    }
                     Timber.d("Game resumed")
                 }
             }
@@ -586,6 +640,13 @@ class MainActivity : ComponentActivity() {
                 }
                 else -> {
                     PluviaApp.xEnvironment?.onPause()
+                    // suspend audio BEFORE freezing the renderer: webView.onPause() doesn't stop AudioContext/<audio>,
+                    // and once frozen evaluateJavascript can't run, so BGM would keep playing with the display off.
+                    PluviaApp.activeWebView?.let { webView ->
+                        webView.evaluateJavascript(PAUSE_MEDIA_JS, null)
+                        runCatching { webView.onPause() }.onFailure { Timber.w(it, "webView.onPause failed") }
+                        SteamService.onGameProcessesSuspended()
+                    }
                     if (PluviaApp.isManualSuspendMode()) {
                         PluviaApp.isOverlayPaused = true
                         Timber.d("Game paused due to app backgrounded (manual resume required)")
@@ -678,6 +739,7 @@ class MainActivity : ComponentActivity() {
     @SuppressLint("RestrictedApi")
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         // Log.d("MainActivity$index", "dispatchKeyEvent(${event.keyCode}):\n$event")
+        LastInput.onKey(event)
 
         var eventDispatched = PluviaApp.events.emit(AndroidEvent.KeyEvent(event)) { keyEvent ->
             keyEvent.any { it }
@@ -708,12 +770,18 @@ class MainActivity : ComponentActivity() {
 
     override fun dispatchGenericMotionEvent(ev: MotionEvent?): Boolean {
         // Log.d("MainActivity$index", "dispatchGenericMotionEvent(${ev?.deviceId}:${ev?.device?.name}):\n$ev")
+        ev?.let(LastInput::onMotion)
 
         val eventDispatched = PluviaApp.events.emit(AndroidEvent.MotionEvent(ev)) { event ->
             event.any { it }
         } == true
 
         return if (!eventDispatched) super.dispatchGenericMotionEvent(ev) else true
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent?): Boolean {
+        ev?.let(LastInput::onMotion)
+        return super.dispatchTouchEvent(ev)
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -803,6 +871,18 @@ class MainActivity : ComponentActivity() {
             return
         }
         // Log.d("MainActivity$index", "Setting orientation to conform")
+
+        // The launcher owns the screen only while the last orientation request was its own
+        // auto set. Games request a concrete set, including portrait-mode containers and the
+        // request MainViewModel sends at launch time, before the container exists - so gating on
+        // "no container running" would swallow those during setup.
+        if (LauncherOrientation.isAuto(conformTo)) {
+            val target = LauncherOrientation.launcherTarget()
+            if (requestedOrientation != target) {
+                requestedOrientation = target
+            }
+            return
+        }
 
         // reverse direction of orientation
         val adjustedOrientation = 360 - orientation

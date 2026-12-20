@@ -21,6 +21,7 @@ object SteamOverlayClient {
     private const val SOCKET_NAME = "gamenative-steam-overlay"
     private const val TIMEOUT_MS = 4000
     private const val TCP_PORT = 57349
+    private val MULTI_RECORD_COMMANDS = setOf("LIST", "ACH")
 
     data class Friend(
         val steamId: Long,
@@ -40,6 +41,8 @@ object SteamOverlayClient {
         val isOnline: Boolean get() = personaState != PERSONA_OFFLINE
         fun isPlaying(appId: Int): Boolean = playingAppId != 0 && playingAppId == appId
     }
+
+    data class AchievementUnlock(val apiName: String, val unlockTime: Long)
 
     data class SelfInfo(val steamId: Long, val connectString: String) {
         /** Games publish a join token only while they are in a joinable session. */
@@ -115,6 +118,37 @@ object SteamOverlayClient {
         return OverlayRequest(dialog, parts.getOrNull(1)?.toLongOrNull() ?: 0L)
     }
 
+    /** Achievements the running game unlocked since the last call; each is reported once. */
+    suspend fun pollAchievementUnlocks(): List<AchievementUnlock> {
+        val lines = request("ACH", quietErrors = true) ?: return emptyList()
+        return lines.mapNotNull { line ->
+            // "U <apiname> <unlocktime>"
+            if (!line.startsWith("U ")) return@mapNotNull null
+            val parts = line.removePrefix("U ").trim().split(' ')
+            val apiName = parts.getOrNull(0)?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+            AchievementUnlock(apiName, parts.getOrNull(1)?.toLongOrNull() ?: 0L)
+        }
+    }
+
+    /** What the running game wants typed right now; see [SteamHostKeyboardProtocol]. */
+    suspend fun pollKeyboardRequest(): SteamHostKeyboardPoll =
+        SteamHostKeyboardProtocol.parsePollReply(
+            request("KBD", quietErrors = true, keepErrorLine = true)?.firstOrNull(),
+        )
+
+    /** Answers a text prompt. True once the host has taken it or no longer waits for it. */
+    suspend fun submitKeyboardText(seq: Long, text: String): Boolean =
+        SteamHostKeyboardProtocol.isSettled(
+            request("KTEXT $seq ${SteamHostKeyboardProtocol.encode(text)}", quietErrors = true, keepErrorLine = true)
+                ?.firstOrNull(),
+        )
+
+    /** Cancels a text prompt, or reports that the keyboard the game asked for was closed. */
+    suspend fun closeKeyboardRequest(seq: Long): Boolean =
+        SteamHostKeyboardProtocol.isSettled(
+            request("KCLOSE $seq", quietErrors = true, keepErrorLine = true)?.firstOrNull(),
+        )
+
     private fun parseFriend(line: String): Friend? {
         // "F <steamid> <personaState> <playingAppId> <rel> <lobbyId> <name...>"
         if (!line.startsWith("F ")) return null
@@ -158,7 +192,15 @@ object SteamOverlayClient {
         }
     }
 
-    private suspend fun request(command: String): List<String>? = withContext(Dispatchers.IO) {
+    private suspend fun request(
+        command: String,
+        quietErrors: Boolean = false,
+        keepErrorLine: Boolean = false,
+    ): List<String>? = withContext(Dispatchers.IO) {
+        val verb = command.substringBefore(' ')
+        val multiRecord = verb in MULTI_RECORD_COMMANDS
+        // Typed text (possibly a password) never goes to the log.
+        val logged = if (verb == "KTEXT") command.substringBeforeLast(' ') else command
         try {
             openHost().use { conn ->
                 conn.output.write("$command\n".toByteArray())
@@ -171,13 +213,17 @@ object SteamOverlayClient {
                     when {
                         line == "." -> return@withContext out
                         line.startsWith("ERR") -> {
-                            Timber.w("SteamOverlayClient: '$command' -> $line")
-                            return@withContext null
+                            if (quietErrors) {
+                                Timber.d("SteamOverlayClient: '$logged' -> $line")
+                            } else {
+                                Timber.w("SteamOverlayClient: '$logged' -> $line")
+                            }
+                            return@withContext if (keepErrorLine) listOf(line) else null
                         }
                         else -> {
                             out.add(line)
                             // Single-record replies have no terminator; don't block on more.
-                            if (out.size == 1 && !command.startsWith("LIST")) {
+                            if (out.size == 1 && !multiRecord) {
                                 return@withContext out
                             }
                         }
@@ -186,7 +232,7 @@ object SteamOverlayClient {
                 out
             }
         } catch (e: Exception) {
-            Timber.d("SteamOverlayClient: '$command' failed: ${e.message}")
+            if (command != "POLL" && command != "KBD") Timber.d("SteamOverlayClient: '$logged' failed: ${e.message}")
             null
         }
     }

@@ -3,6 +3,7 @@ package app.gamenative.service.ea
 import android.content.Context
 import android.os.SystemClock
 import android.util.Base64
+import app.gamenative.utils.CloudSaveBackupManager
 import com.winlator.container.Container
 import java.io.File
 import java.math.BigInteger
@@ -95,6 +96,7 @@ object EaCloudSavesManager {
         steamAppId: Int,
         gameDir: File,
         preference: EaCloudPreference,
+        offerContentId: String = "",
     ): PullResult = withContext(Dispatchers.IO) {
         mutexFor(steamAppId).withLock {
             sessions.remove(steamAppId)
@@ -106,7 +108,7 @@ object EaCloudSavesManager {
                 } else {
                     remembered[steamAppId]?.takeIf { now() - it.at < REMEMBER_MS }?.preference ?: EaCloudPreference.NONE
                 }
-                val result = pull(context, container, steamAppId, gameDir, effective)
+                val result = pull(context, container, steamAppId, gameDir, effective, offerContentId)
                 if (result == PullResult.Synced && effective == EaCloudPreference.REMOTE) remembered.remove(steamAppId)
                 result
             } catch (e: CancellationException) {
@@ -191,9 +193,10 @@ object EaCloudSavesManager {
         steamAppId: Int,
         gameDir: File,
         preference: EaCloudPreference,
+        offerContentId: String,
     ): PullResult {
         if (!EaAuthManager.isLoggedIn(context)) return PullResult.Failed("not_signed_in")
-        val target = EaCloudSaveConfig.resolve(context, contentIds(gameDir)) ?: return PullResult.NoCloudSaves
+        val target = EaCloudSaveConfig.resolve(context, (contentIds(gameDir) + offerContentId).filter { it.isNotEmpty() }.distinct()) ?: return PullResult.NoCloudSaves
         val driveC = File(container.rootDir, ".wine/drive_c")
         val state = loadState(container)
         val lock = EaCloudSyncApi.acquire(context, target.cloudId, EaCloudLockMode.READ)
@@ -213,6 +216,18 @@ object EaCloudSavesManager {
             if (plan.removeLocal.size >= MASS_REMOVE_MIN && plan.removeLocal.size * 2 > local.size) {
                 Timber.tag(TAG).w("Cloud save pull for $steamAppId would remove ${plan.removeLocal.size} of ${local.size} local saves, skipped")
                 return PullResult.Failed("mass_delete_guard")
+            }
+
+            val overwrites = plan.download.any { name ->
+                view.entries[name]?.let { EaCloudSaveConfig.toFile(it.localName, driveC) }?.isFile == true
+            }
+            if (plan.removeLocal.isNotEmpty() || overwrites) {
+                CloudSaveBackupManager.backup(
+                    context,
+                    CloudSaveBackupManager.PROVIDER_EA,
+                    steamAppId.toString(),
+                    listOf(CloudSaveBackupManager.BackupRoot("driveC", driveC, local.values.map { it.file })),
+                )
             }
 
             val probe = FormatProbe()
@@ -406,7 +421,7 @@ object EaCloudSavesManager {
     private fun describe(e: Throwable): String = if (e is EaCloudSyncException) e.message.orEmpty() else e.javaClass.simpleName
 
     private fun contentIds(gameDir: File): List<String> =
-        File(gameDir, "__Installer/installerdata.xml").takeIf { it.exists() }
+        EaInstallerData.file(gameDir)
             ?.let { f -> runCatching { f.readText() }.getOrNull() }
             ?.let { EaLaunchSession.parseContentIds(it) }
             .orEmpty()

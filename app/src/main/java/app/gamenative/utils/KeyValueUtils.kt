@@ -28,8 +28,12 @@ import java.util.Date
 import java.util.Locale
 import timber.log.Timber
 
-// Bumping re-parses the whole SteamApp row from PICS on next login and also triggers the root-override cloud requery.
-const val CURRENT_UFS_PARSE_VERSION = 7
+// Bumping re-parses the whole SteamApp row from PICS on next login.
+const val CURRENT_UFS_PARSE_VERSION = 12
+
+// Last version that changed how save paths resolve. Rows parsed before it also get the root-override
+// cloud requery; raise it together with CURRENT_UFS_PARSE_VERSION only for such a change.
+const val UFS_PATH_LOGIC_PARSE_VERSION = 10
 
 /**
  * Extension functions relating to [KeyValue] as the receiver type.
@@ -126,28 +130,30 @@ fun KeyValue.generateSteamApp(): SteamApp {
         controllerSupport = ControllerSupport.from(this["common"]["controller_support"].value),
         isVrOnly = vr?.isVrOnly == true,
         isVrSupported = vr?.isVrSupported == true,
-        demoOfAppId = this["common"]["extended"]["demoofappid"].asInteger(),
+        demoOfAppId = extendedValue("demoofappid").asInteger(),
         developer = this["extended"]["developer"].value.orEmpty(),
         publisher = this["extended"]["publisher"].value.orEmpty(),
         homepageUrl = this["extended"]["homepage"].value.orEmpty(),
-        gameManualUrl = this["common"]["extended"]["gamemanualurl"].value.orEmpty(),
-        loadAllBeforeLaunch = this["common"]["extended"]["loadallbeforelaunch"].asBoolean(),
+        gameManualUrl = extendedValue("gamemanualurl").value.orEmpty(),
+        loadAllBeforeLaunch = extendedValue("loadallbeforelaunch").asBoolean(),
         dlcAppIds = parseListOfDlcAppIds(),
-        isFreeApp = this["common"]["extended"]["isfreeapp"].asBoolean(),
-        dlcForAppId = this["extended"]["dlcforappid"].asInteger(this["common"]["extended"]["dlcforappid"].asInteger()),
-        mustOwnAppToPurchase = this["common"]["extended"]["mustownapptopurchase"].asInteger(),
-        dlcAvailableOnStore = this["common"]["extended"]["dlcavailableonstore"].asBoolean(),
-        optionalDlc = this["common"]["extended"]["optionaldlc"].asBoolean(),
-        gameDir = this["common"]["extended"]["gamedir"].value.orEmpty(),
-        installScript = this["common"]["extended"]["installscript"].value.orEmpty(),
-        noServers = this["common"]["extended"]["noservers"].asBoolean(),
-        order = this["common"]["extended"]["order"].asBoolean(),
-        primaryCache = this["common"]["extended"]["primarycache"].asInteger(),
-        validOSList = OS.from(this["common"]["extended"]["validoslist"].value),
-        thirdPartyCdKey = this["common"]["extended"]["thirdpartycdkey"].asBoolean(),
-        visibleOnlyWhenInstalled = this["common"]["extended"]["visibleonlywheninstalled"].asBoolean(),
-        visibleOnlyWhenSubscribed = this["common"]["extended"]["visibleonlywhensubscribed"].asBoolean(),
-        launchEulaUrl = this["common"]["extended"]["launcheula"].value.orEmpty(),
+        isFreeApp = extendedValue("isfreeapp").asBoolean(),
+        dlcForAppId = extendedValue("dlcforappid").asInteger(),
+        mustOwnAppToPurchase = extendedValue("mustownapptopurchase").asInteger(),
+        dlcAvailableOnStore = extendedValue("dlcavailableonstore").asBoolean(),
+        optionalDlc = extendedValue("optionaldlc").asBoolean(),
+        gameDir = extendedValue("gamedir").value.orEmpty(),
+        installScript = listOf(this["config"], this["extended"], this["common"]["extended"])
+            .firstNotNullOfOrNull { it["installscript"].value?.trim()?.takeIf { name -> name.isNotEmpty() } }
+            .orEmpty(),
+        noServers = extendedValue("noservers").asBoolean(),
+        order = extendedValue("order").asBoolean(),
+        primaryCache = extendedValue("primarycache").asInteger(),
+        validOSList = OS.from(extendedValue("validoslist").value),
+        thirdPartyCdKey = extendedValue("thirdpartycdkey").asBoolean(),
+        visibleOnlyWhenInstalled = extendedValue("visibleonlywheninstalled").asBoolean(),
+        visibleOnlyWhenSubscribed = extendedValue("visibleonlywhensubscribed").asBoolean(),
+        launchEulaUrl = extendedValue("launcheula").value.orEmpty(),
         eulas = this["common"]["eulas"].children.mapNotNull { eula ->
             val id = eula["id"].value?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
             EulaInfo(
@@ -180,6 +186,8 @@ fun KeyValue.generateSteamApp(): SteamApp {
                     configOS = OS.from(it["config"]["oslist"].value),
                     configArch = OSArch.from(it["config"]["osarch"].value),
                     arguments = it["arguments"].value.orEmpty(),
+                    option = it.name?.toIntOrNull() ?: -1,
+                    betaKey = it["config"]["betakey"].value.orEmpty(),
                 )
             },
             steamControllerTemplateIndex = this["config"]["steamcontrollertemplateindex"].asInteger(),
@@ -220,14 +228,14 @@ fun KeyValue.generateSteamApp(): SteamApp {
                 maxNumFiles = this["ufs"]["maxnumfiles"].asInteger(),
                 saveFilePatterns = this["ufs"]["savefiles"].children.mapNotNull { saveFile ->
                     val platforms = saveFile["platforms"].children.map { it.value?.lowercase() }
-                    if (platforms.isNotEmpty() && "windows" !in platforms) return@mapNotNull null
+                    if (platforms.isNotEmpty() && "windows" !in platforms && "all" !in platforms) return@mapNotNull null
 
                     val originalRoot = PathType.from(saveFile["root"].value)
                     // Treat "." and "/" as empty: both mean "root of this path type" with no
                     // subdirectory. Keeping the literal value causes addpath joins to produce
                     // "MyGame/." or "MyGame/" and stores uploadPath = "." or "/" which breaks
                     // cloud key lookups in SteamAutoCloud (e.g. Danganronpa 2 uses path="/").
-                    val originalPath = saveFile["path"].value.orEmpty().let { if (it == "." || it == "/") "" else it }
+                    val originalPath = saveFile["path"].value.orEmpty().let { if (it == "." || it == "/") "" else it.removeSuffix("/.") }
                     val rootRemap = rootOverrides.find { it.fromRoot == originalRoot }
 
                     SaveFilePattern(
@@ -254,6 +262,8 @@ fun KeyValue.generateSteamApp(): SteamApp {
                         recursive = saveFile["recursive"].asInteger(0),
                         uploadRoot = originalRoot,
                         uploadPath = originalPath,
+                        // Steam splits this list on spaces, commas and semicolons (Quake 4: "txt;tga").
+                        siblings = saveFile["siblings"].value.orEmpty().split(' ', ',', ';').filter { it.isNotEmpty() },
                     )
                 },
             )
@@ -291,6 +301,10 @@ fun List<KeyValue>.generateManifest(): Map<String, ManifestInfo> = associate { m
         download = manifest["download"].asLong(),
     )
 }
+
+/** An `extended` key: Steam puts the section at the top level; some older app info nests it in `common`. */
+private fun KeyValue.extendedValue(key: String): KeyValue =
+    this["extended"][key].takeIf { it.value != null } ?: this["common"]["extended"][key]
 
 /** Parses Steam's comma-separated `listofdlc` extended field into app IDs. */
 private fun KeyValue.parseListOfDlcAppIds(): List<Int> {

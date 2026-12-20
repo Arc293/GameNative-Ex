@@ -133,6 +133,33 @@ class BestConfigServiceTest {
         assertEquals(true, result["loadMods"])
     }
 
+    /** A best config shared from a Samsung Adreno 740 must not carry its UBWC flag hint to other devices. */
+    @Test
+    fun testUbwcFlagHintKeptOnlyOnSamsung() {
+        val withHint = cs2MaliExactMatchResponse.replace("DXVK_FRAME_RATE=60", "FD_DEV_FEATURES=enable_tp_ubwc_flag_hint=1 PULSE_LATENCY_MSEC=144")
+        val bestConfig = parseBestConfig(withHint)
+        fun envVars(config: JsonObject = bestConfig, preserve: Boolean = false) = runBlocking {
+            BestConfigService.parseConfigToContainerData(context, config, "exact_gpu_match", true, preserveConfigValues = preserve)
+        }!!["envVars"] as String
+
+        val original = android.os.Build.MANUFACTURER
+        try {
+            org.robolectric.util.ReflectionHelpers.setStaticField(android.os.Build::class.java, "MANUFACTURER", "AYN")
+            assertFalse(envVars().contains("FD_DEV_FEATURES"))
+            assertTrue(envVars().endsWith("TU_DEBUG=noconform PULSE_LATENCY_MSEC=144"))
+            // An escaped space keeps the lookalike inside another variable's value; it must survive.
+            val escaped = "WINEDLLOVERRIDES=a\\ FD_DEV_FEATURES=enable_tp_ubwc_flag_hint=1"
+            assertEquals(escaped, envVars(JsonObject(bestConfig + ("envVars" to JsonPrimitive(escaped)))))
+            // An explicitly picked config (community/support) keeps its values.
+            assertTrue(envVars(preserve = true).contains("FD_DEV_FEATURES=enable_tp_ubwc_flag_hint=1"))
+
+            org.robolectric.util.ReflectionHelpers.setStaticField(android.os.Build::class.java, "MANUFACTURER", "samsung")
+            assertTrue(envVars().contains("FD_DEV_FEATURES=enable_tp_ubwc_flag_hint=1"))
+        } finally {
+            org.robolectric.util.ReflectionHelpers.setStaticField(android.os.Build::class.java, "MANUFACTURER", original)
+        }
+    }
+
     @Test
     fun testGpuFamilyMatch_parsesAllFields() {
         // Test gpu_family_match - should behave the same as exact_gpu_match (apply all fields)
@@ -361,6 +388,79 @@ class BestConfigServiceTest {
 
         assertTrue(updated.launchRealSteam)
         assertEquals(Container.STEAM_TYPE_HEADLESS, updated.steamType)
+    }
+
+    @Test
+    fun testImportedConfigAppliesDirectInputOnly() = runBlocking {
+        val configJson = """
+            {
+                "dxwrapper": "dxvk",
+                "dxwrapperConfig": "version=1.10.3",
+                "containerVariant": "bionic",
+                "wineVersion": "proton-9.0-arm64ec",
+                "inputType": 1
+            }
+        """.trimIndent()
+
+        val parsed = BestConfigService.parseConfigResult(
+            context,
+            Json.parseToJsonElement(configJson).jsonObject,
+            "exact_gpu_match",
+            true,
+        )
+        val updated = ContainerUtils.applyBestConfigMapToContainerData(
+            ContainerData(enableXInput = true, enableDInput = true),
+            parsed.config,
+        )
+
+        assertFalse(updated.enableXInput)
+        assertTrue(updated.enableDInput)
+    }
+
+    @Test
+    fun testExternalConfigDropsRedistComponentsItTurnsOff() = runBlocking {
+        val configJson = Json.parseToJsonElement(
+            """
+            {
+                "dxwrapper": "dxvk",
+                "dxwrapperConfig": "version=1.10.3",
+                "containerVariant": "bionic",
+                "wineVersion": "proton-9.0-arm64ec",
+                "wincomponents": "direct3d=1,directshow=0,vcrun2010=0,vcrun2022=0,xaudio=0,physx=1,vcrun2013=1"
+            }
+            """.trimIndent(),
+        ).jsonObject
+
+        val known = BestConfigService.parseConfigResult(context, configJson, "exact_gpu_match", true)
+        val imported = BestConfigService.parseConfigResult(context, configJson, "exact_gpu_match", true, keepRedistOff = true)
+
+        assertEquals("direct3d=1,directshow=0,vcrun2010=0,physx=1,vcrun2013=1", known.config["wincomponents"])
+        assertEquals(
+            "direct3d=1,directshow=0,vcrun2010=0,vcrun2022=0,xaudio=0,physx=1,vcrun2013=1",
+            imported.config["wincomponents"],
+        )
+    }
+
+    @Test
+    fun testExternalConfigOfOnlyRedistComponentsTurnedOffLeavesWincomponentsAlone() = runBlocking {
+        val configJson = Json.parseToJsonElement(
+            """
+            {
+                "dxwrapper": "dxvk",
+                "dxwrapperConfig": "version=1.10.3",
+                "containerVariant": "bionic",
+                "wineVersion": "proton-9.0-arm64ec",
+                "wincomponents": "xaudio=0,vcrun2022=0"
+            }
+            """.trimIndent(),
+        ).jsonObject
+
+        val parsed = BestConfigService.parseConfigResult(context, configJson, "exact_gpu_match", true)
+        val current = Container.DEFAULT_WINCOMPONENTS + ",vcrun2022=1"
+        val updated = ContainerUtils.applyBestConfigMapToContainerData(ContainerData(wincomponents = current), parsed.config)
+
+        assertFalse(parsed.config.containsKey("wincomponents"))
+        assertEquals(current, updated.wincomponents)
     }
 
     @Test
@@ -651,6 +751,39 @@ class BestConfigServiceTest {
         val result = runBlocking { BestConfigService.parseConfigToContainerData(context, bestConfig, "exact_gpu_match", true) }
 
         assertTrue("Result should not be null", result!!.isEmpty())
+    }
+
+    @Test
+    fun testUnknownFexcorePreset_forceApplyDefaultsPresetAndKeepsOtherKeys() {
+        val configJson = """
+            {
+                "wineVersion": "proton-9.0-arm64ec",
+                "dxwrapper": "dxvk",
+                "dxwrapperConfig": "version=2.4.1,framerate=0,maxDeviceMemory=0,async=1,asyncCache=0",
+                "containerVariant": "bionic",
+                "box64Version": "0.3.6",
+                "emulator": "FEXCore",
+                "fexcorePreset": "CUSTOM-1",
+                "launchRealSteam": true,
+                "steamType": "headless"
+            }
+        """.trimIndent()
+
+        val bestConfig = Json.parseToJsonElement(configJson).jsonObject
+
+        val rejected = runBlocking { BestConfigService.parseConfigResult(context, bestConfig, "exact_gpu_match", true) }
+        assertTrue(rejected.config.isEmpty())
+        assertEquals(listOf("FEXCore preset CUSTOM-1"), rejected.missingComponents)
+
+        val forced = runBlocking {
+            BestConfigService.parseConfigToContainerData(context, bestConfig, "exact_gpu_match", true, forceApply = true)
+        }
+
+        assertNotNull(forced)
+        assertEquals(PrefManager.fexcorePreset, forced!!["fexcorePreset"])
+        assertEquals(true, forced["launchRealSteam"])
+        assertEquals("FEXCore", forced["emulator"])
+        assertEquals("proton-9.0-arm64ec", forced["wineVersion"])
     }
 
     /**
@@ -1083,6 +1216,24 @@ class BestConfigServiceTest {
     }
 
     @Test
+    fun arm64EcBox64SelectionUsesWowBox64Only() {
+        assertFalse(BestConfigService.usesNativeBox64("proton-10.0-arm64ec-2"))
+        assertTrue(BestConfigService.usesWowBox64("proton-10.0-arm64ec-2", "Box64"))
+    }
+
+    @Test
+    fun arm64EcFexSelectionUsesNeitherBox64Profile() {
+        assertFalse(BestConfigService.usesNativeBox64("proton-11.0-arm64ec"))
+        assertFalse(BestConfigService.usesWowBox64("proton-11.0-arm64ec", "FEXCore"))
+    }
+
+    @Test
+    fun x86_64WineUsesNativeBox64Only() {
+        assertTrue(BestConfigService.usesNativeBox64("proton-9.0-x86_64"))
+        assertFalse(BestConfigService.usesWowBox64("proton-9.0-x86_64", "Box64"))
+    }
+
+    @Test
     fun fallbackFilter_keepsRuntimeVariantButRemovesGpuSpecificSettings() {
         val config = Json.parseToJsonElement(
             """{
@@ -1127,5 +1278,36 @@ class BestConfigServiceTest {
             )
         }
     }
-}
 
+    @Test
+    fun bestConfigMatch_roundTripsAndReadsLegacyPlainString() {
+        val m = BestConfigService.BestConfigMatch("gpu_family_match", 1234, "Adreno (TM) 740")
+        assertEquals(m, BestConfigService.BestConfigMatch.parse(m.toJson()))
+        assertEquals(BestConfigService.BestConfigMatch("fallback_match"), BestConfigService.BestConfigMatch.parse("fallback_match\n"))
+        assertEquals(BestConfigService.BestConfigMatch("exact_gpu_match"), BestConfigService.BestConfigMatch.parse(BestConfigService.BestConfigMatch("exact_gpu_match").toJson()))
+        assertNull(BestConfigService.BestConfigMatch.parse(""))
+    }
+    @Test
+    fun parseBestConfigResponse_overlayOnlyAnswerWithNullMatchFields() {
+        val json = org.json.JSONObject(
+            """{"bestConfig":{"dxwrapper":"dxvk","envVars":"A=1"},"matchType":"fallback_match","matchedGpu":null,"matchedDeviceId":null,"matchedStore":null}""",
+        )
+        val parsed = BestConfigService.parseBestConfigResponse(json, "steam")
+        assertEquals("fallback_match", parsed.matchType)
+        assertEquals("", parsed.matchedGpu)
+        assertEquals(null, parsed.matchedDeviceId)
+        assertEquals("steam", parsed.matchedStore)
+        assertEquals("dxvk", parsed.bestConfig["dxwrapper"]?.toString()?.trim('"'))
+    }
+
+    @Test
+    fun parseBestConfigResponse_learnedAnswerKeepsMatchFields() {
+        val json = org.json.JSONObject(
+            """{"bestConfig":{"dxwrapper":"dxvk"},"matchType":"exact_gpu_match","matchedGpu":"Mali-G57 MC2","matchedDeviceId":7929}""",
+        )
+        val parsed = BestConfigService.parseBestConfigResponse(json, "steam")
+        assertEquals("Mali-G57 MC2", parsed.matchedGpu)
+        assertEquals(7929, parsed.matchedDeviceId)
+    }
+
+}

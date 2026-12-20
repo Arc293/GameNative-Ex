@@ -165,6 +165,12 @@
             android:exported="false"
             android:theme="@style/Theme.Pluvia" />
 
+        <!-- Ubisoft account sign-in (in-app WebView; the page handles two-factor and bot checks) -->
+        <activity
+            android:name=".ui.screen.auth.UbisoftOAuthActivity"
+            android:exported="false"
+            android:theme="@style/Theme.Pluvia" />
+
         <!-- EA account connections page, for linking Steam before a first launch -->
         <activity
             android:name=".ui.screen.auth.EaSteamLinkActivity"
@@ -238,7 +244,19 @@
             android:foregroundServiceType="dataSync" />
 
         <service
+            android:name=".service.store.StoreDownloadService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
+        <service
             android:name=".service.NexusModImportService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
+        <service
+            android:name=".service.cloud.SaveUploadService"
             android:enabled="true"
             android:exported="false"
             android:foregroundServiceType="dataSync" />

@@ -54,9 +54,11 @@ enum { GNO_NONE = 0, GNO_UPPER = 1, GNO_LOWER = 2 };
  * Result of path resolution.
  * GNO_IN: path is the overlay-relative path ("" for the root), textually normalised.
  * GNO_PASS: path (only filled by gno_resolve_abs) is the absolute normalised path.
+ * dir: the caller's path ended in "/" or "/.", so a final symlink is always followed.
  */
 typedef struct gno_res {
     int kind;
+    int dir;
     char path[GNO_PATH_MAX];
 } gno_res;
 
@@ -83,6 +85,11 @@ int gno_init(const gno_ops *ops, const char *upper, const char *lower, const cha
              int debug, const char *logpath);
 int gno_active(void);
 void gno_shutdown(void);
+
+/** Colon-separated entry names to drop from every directory listing (NULL or "" clears). */
+void gno_set_hidden(const char *names);
+/** 1 when name is on the hidden list. Works whether or not the overlay is active. */
+int gno_hidden_name(const char *name);
 void gno_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 /** Cheap test: 0 means the absolute path can never be inside the overlay. */

@@ -2,9 +2,7 @@ package app.gamenative.powercontrol.drivers
 
 import android.annotation.SuppressLint
 import android.content.Context
-import android.os.DeadObjectException
 import android.os.IBinder
-import android.os.Parcel
 import app.gamenative.PrefManager
 import app.gamenative.powercontrol.PowerBaseline
 import app.gamenative.powercontrol.PowerBaselineEntry
@@ -17,7 +15,6 @@ import app.gamenative.powercontrol.profiles.PerformancePreset
 import kotlinx.serialization.json.Json
 import timber.log.Timber
 import java.io.File
-import java.nio.charset.Charset
 import java.util.concurrent.Executors
 
 /**
@@ -98,6 +95,14 @@ class PServerDriver(private val context: Context? = null) : PerformanceDriver() 
     // CPU cluster mapping for affinity control
     private var cpuClusters: Map<CpuCluster, List<Int>> = emptyMap()
 
+    // Per-cluster capacity: the kernel's cpu_capacity (1024 = the fastest core) when every
+    // policy reports one, else cpuinfo_max_freq in kHz. Read with the cluster grouping.
+    private var cpuClusterCapacities: Map<CpuCluster, Long> = emptyMap()
+
+    /** What [getCpuClusterCapacity] is measured in: "cpu_capacity", "max_freq" or "none". */
+    var cpuClusterCapacitySource: String = "none"
+        private set
+
     // Track modified sysfs files for permission restoration
     private val modifiedSysfsFiles = mutableSetOf<String>()
 
@@ -129,6 +134,11 @@ class PServerDriver(private val context: Context? = null) : PerformanceDriver() 
     private var allAvailableGovernors: List<String> = emptyList()
     private var allAvailableCpuFrequencies: List<Long> = emptyList()
     private var allAvailableGpuFrequencies: List<Long> = emptyList()
+
+    // Optimize power setting: per-policy max-freq ceilings in kHz and the slowest-allowed GPU max_pwrlevel floor
+    private val maxFreqCeilings = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    @Volatile
+    private var gpuMaxLevelFloor: Int? = null
 
     init {
         // Check GPU support once during initialization
@@ -978,11 +988,11 @@ class PServerDriver(private val context: Context? = null) : PerformanceDriver() 
                 if (isBatchMode) {
                     for (policy in cpuPolicies) {
                         // Cap at policy's max frequency
-                        val cappedValue = if (policy.maxFrequency > 0) {
+                        val cappedValue = ceiled(policy, if (policy.maxFrequency > 0) {
                             minOf(value, policy.maxFrequency)
                         } else {
                             value
-                        }
+                        })
                         batchFilePaths.add(policy.maxFreqPath)
                         batchCommands.add("echo '$cappedValue' > '${policy.maxFreqPath}'")
                         modifiedSysfsFiles.add(policy.maxFreqPath)
@@ -994,11 +1004,11 @@ class PServerDriver(private val context: Context? = null) : PerformanceDriver() 
                 var success = true
                 for (policy in cpuPolicies) {
                     // Cap at policy's max frequency
-                    val cappedValue = if (policy.maxFrequency > 0) {
+                    val cappedValue = ceiled(policy, if (policy.maxFrequency > 0) {
                         minOf(value, policy.maxFrequency)
                     } else {
                         value
-                    }
+                    })
 
                     if (!writeSysfsFile(policy.maxFreqPath, cappedValue.toString())) {
                         success = false
@@ -1088,9 +1098,12 @@ class PServerDriver(private val context: Context? = null) : PerformanceDriver() 
         return commitInternal()
     }
 
+    private fun ceiled(policy: CpuPolicy, value: Long): Long = maxFreqCeilings[policy.maxFreqPath]?.let { minOf(it, value) } ?: value
+
     private fun queueClusterMaxFreq(policy: CpuPolicy, value: Long) {
+        val capped = ceiled(policy, value)
         batchFilePaths.add(policy.maxFreqPath)
-        batchCommands.add("echo '$value' > '${policy.maxFreqPath}'")
+        batchCommands.add("echo '$capped' > '${policy.maxFreqPath}'")
         modifiedSysfsFiles.add(policy.maxFreqPath)
     }
 
@@ -1291,7 +1304,49 @@ class PServerDriver(private val context: Context? = null) : PerformanceDriver() 
         val sysfsLevel = if (numLevels > 0) numLevels - 1 - level else level
 
         val maxPath = "$GPU_BASE_PATH/max_pwrlevel"
-        return writeGpuPowerLevel(maxPath, sysfsLevel)
+        return writeGpuPowerLevel(maxPath, gpuMaxLevelFloor?.let { maxOf(it, sysfsLevel) } ?: sysfsLevel)
+    }
+
+    /** A CPU cluster's cores, operating points (kHz, ascending) and the max-freq cap in force; null without a policy. */
+    data class ClusterPowerState(val cores: List<Int>, val tableKhz: List<Long>, val maxKhz: Long?)
+
+    fun readClusterPowerState(cluster: CpuCluster): ClusterPowerState? {
+        val policy = policyForCluster(cluster) ?: return null
+        val cores = cpuClusters[cluster].orEmpty()
+        if (cores.isEmpty()) return null
+        val max = readSysfsFile(policy.maxFreqPath)?.trim()?.toLongOrNull()
+        return ClusterPowerState(cores, getAvailableCpuFrequenciesForCluster(cluster), max)
+    }
+
+    /** GPU operating points in kHz, ascending, and the sysfs max_pwrlevel in force (0 = fastest); null without GPU control. */
+    fun readGpuPowerState(): Pair<List<Long>, Int>? {
+        if (!isGpuSupported()) return null
+        val table = getAvailableGpuFrequencies()
+        val level = readSysfsFile("$GPU_BASE_PATH/max_pwrlevel")?.trim()?.toIntOrNull() ?: return null
+        return table to level
+    }
+
+    /**
+     * Sets [cluster]'s max-freq ceiling and writes it now; every later max-freq write to that cluster, from the
+     * profile or a tuner, is clamped to it. Returns the ceiling in kHz, or null when it could not be written.
+     */
+    fun setClusterCeiling(cluster: CpuCluster, ceilingKhz: Long): Long? {
+        val policy = policyForCluster(cluster) ?: return null
+        maxFreqCeilings[policy.maxFreqPath] = ceilingKhz
+        beginUpdate()
+        queueClusterMaxFreq(policy, ceilingKhz)
+        return ceilingKhz.takeIf { commitInternal() }
+    }
+
+    /** Sets the slowest GPU max_pwrlevel that later writes may ask for, and writes it now. */
+    fun setGpuMaxLevelFloor(sysfsLevel: Int): Boolean {
+        gpuMaxLevelFloor = sysfsLevel
+        return writeGpuPowerLevel("$GPU_BASE_PATH/max_pwrlevel", sysfsLevel)
+    }
+
+    fun clearPowerCeilings() {
+        maxFreqCeilings.clear()
+        gpuMaxLevelFloor = null
     }
 
     override fun getDefaultProfile(): PowerProfile {
@@ -1538,6 +1593,8 @@ class PServerDriver(private val context: Context? = null) : PerformanceDriver() 
             }
         }
 
+        identifyClusterCapacities(clusters, policiesWithFreq)
+
         Timber.tag(TAG).i("Identified CPU clusters:")
         clusters.forEach { (cluster, cores) ->
             val freq = policiesWithFreq.find { cores.intersect(it.cpuCores.toSet()).isNotEmpty() }?.maxFrequency ?: 0
@@ -1545,6 +1602,28 @@ class PServerDriver(private val context: Context? = null) : PerformanceDriver() 
         }
 
         return clusters
+    }
+
+    /**
+     * Sets [cpuClusterCapacities]: per cluster the largest cpu_capacity of its policies (read from
+     * each policy's first core), or the largest cpuinfo_max_freq when any policy has no
+     * cpu_capacity. Capacity is the better measure: on a Snapdragon 8 Gen 2 the little cores run
+     * at 63 % of the prime core's frequency but have about a third of its capacity.
+     */
+    private fun identifyClusterCapacities(clusters: Map<CpuCluster, List<Int>>, policies: List<CpuPolicy>) {
+        val capacities = policies.map { policy ->
+            policy.cpuCores.firstOrNull()?.let { cpu ->
+                readSysfsFile("/sys/devices/system/cpu/cpu$cpu/cpu_capacity")?.toLongOrNull()
+            }?.takeIf { it > 0 }
+        }
+        val useCapacity = capacities.isNotEmpty() && capacities.all { it != null }
+        cpuClusterCapacitySource = if (useCapacity) "cpu_capacity" else "max_freq"
+        cpuClusterCapacities = clusters.mapValues { (_, cores) ->
+            policies.indices
+                .filter { i -> policies[i].cpuCores.any { it in cores } }
+                .maxOfOrNull { i -> if (useCapacity) capacities[i]!! else policies[i].maxFrequency } ?: 0L
+        }
+        Timber.tag(TAG).i("CPU cluster capacities ($cpuClusterCapacitySource): $cpuClusterCapacities")
     }
 
     // ========================================
@@ -1559,6 +1638,13 @@ class PServerDriver(private val context: Context? = null) : PerformanceDriver() 
      */
     fun getCpuCoresByCluster(cluster: CpuCluster): List<Int> {
         return cpuClusters[cluster] ?: emptyList()
+    }
+
+    /**
+     * Capacity of [cluster] in [cpuClusterCapacitySource] units, 0 when unknown.
+     */
+    fun getCpuClusterCapacity(cluster: CpuCluster): Long {
+        return cpuClusterCapacities[cluster] ?: 0L
     }
 
     /**
@@ -1777,24 +1863,6 @@ class PServerDriver(private val context: Context? = null) : PerformanceDriver() 
         }
     }
 
-    @Volatile
-    private var cachedBinder: IBinder? = null
-
-    /**
-     * Get a binder connection to PServer, caching it between calls.
-     * The cache is dropped when a transaction fails with [DeadObjectException].
-     */
-    private fun getPServerBinder(): IBinder? {
-        cachedBinder?.let { if (it.isBinderAlive) return it }
-        val binder = runCatching {
-            val serviceManager = Class.forName("android.os.ServiceManager")
-            val getService = serviceManager.getDeclaredMethod("getService", String::class.java)
-            getService.invoke(serviceManager, "PServerBinder") as IBinder
-        }.getOrNull()
-        cachedBinder = binder
-        return binder
-    }
-
     /**
      * Execute command as root via PServer binder.
      * Runs on dedicated single-thread executor to avoid blocking caller.
@@ -1820,53 +1888,7 @@ class PServerDriver(private val context: Context? = null) : PerformanceDriver() 
         }
     }
 
-    /**
-     * Internal implementation of executeAsRoot that runs on the executor thread
-     */
-    private fun executeAsRootInternal(cmd: String): Result<String?> {
-        // Get fresh binder for each operation
-        val binder = getPServerBinder()
-            ?: return Result.failure(IllegalStateException("Failed to get PServer binder"))
-
-        val data = Parcel.obtain()
-        val reply = Parcel.obtain()
-        return try {
-            data.writeStringArray(arrayOf(cmd, "1"))
-            binder.transact(0, data, reply, 0)
-            Result.success(decodeReply(reply))
-        } catch (e: DeadObjectException) {
-            Timber.tag(TAG).e(e, "PServer binder died during transaction, retrying once")
-
-            // Retry once with fresh binder
-            cachedBinder = null
-            val retryBinder = getPServerBinder()
-            if (retryBinder != null) {
-                try {
-                    data.writeStringArray(arrayOf(cmd, "1"))
-                    retryBinder.transact(0, data, reply, 0)
-                    Result.success(decodeReply(reply))
-                } catch (retryException: Throwable) {
-                    Timber.tag(TAG).e(retryException, "Retry after getting fresh binder failed")
-                    Result.failure(retryException)
-                }
-            } else {
-                Result.failure(e)
-            }
-        } catch (throwable: Throwable) {
-            Timber.tag(TAG).e(throwable, "Failed to execute command via PServer: $cmd")
-            Result.failure(throwable)
-        } finally {
-            data.recycle()
-            reply.recycle()
-        }
-    }
-
-    private fun decodeReply(reply: Parcel): String? {
-        return reply.createByteArray()
-            ?.toString(Charset.defaultCharset())
-            ?.trim()
-            ?.let { value -> if (value == "null") null else value }
-    }
+    private fun executeAsRootInternal(cmd: String): Result<String?> = PServerShell.transact(cmd)
 
     private fun readSysfsFile(path: String): String? {
         // Try using PServer cat command first (works with root permissions)

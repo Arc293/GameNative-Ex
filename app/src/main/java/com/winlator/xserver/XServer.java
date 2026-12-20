@@ -46,10 +46,12 @@ public class XServer {
     private WinHandler winHandler;
     private final EnumMap<Lockable, ReentrantLock> locks = new EnumMap<>(Lockable.class);
     private volatile boolean relativeMouseMovement = false;
+    private volatile ScreenInfo effectiveScreenInfo;
     private final boolean mouseDragCompatibilityEnabled;
     private boolean simulateTouchScreen = false;
     private final boolean runningFromGlibc;
     private volatile boolean flatPresentationEnabled = true;
+    private volatile boolean freeExtensionResourcesOnClose = false;
 
     public XServer(ScreenInfo screenInfo, boolean useGlibcContainer) {
         this(screenInfo, useGlibcContainer, false);
@@ -75,6 +77,24 @@ public class XServer {
 
         DesktopHelper.attachTo(this);
         setupExtensions();
+
+        effectiveScreenInfo = screenInfo;
+        windowManager.addOnWindowModificationListener(new WindowManager.OnWindowModificationListener() {
+            @Override
+            public void onMapWindow(Window window) {
+                if (isDesktopWindow(window)) effectiveScreenInfo = computeEffectiveScreenInfo();
+            }
+
+            @Override
+            public void onUnmapWindow(Window window) {
+                if (isDesktopWindow(window)) effectiveScreenInfo = computeEffectiveScreenInfo();
+            }
+
+            @Override
+            public void onUpdateWindowGeometry(Window window, boolean resized) {
+                if (resized && isDesktopWindow(window)) effectiveScreenInfo = computeEffectiveScreenInfo();
+            }
+        });
     }
 
     public boolean isRelativeMouseMovement() {
@@ -113,6 +133,15 @@ public class XServer {
 
     public boolean isFlatPresentationEnabled() {
         return flatPresentationEnabled;
+    }
+
+    /** A closed connection also frees its DRI3 pixmaps, SYNC fences and Present selections (hybrid sessions). */
+    public void setFreeExtensionResourcesOnClose(boolean enabled) {
+        freeExtensionResourcesOnClose = enabled;
+    }
+
+    public boolean isFreeExtensionResourcesOnClose() {
+        return freeExtensionResourcesOnClose;
     }
 
     public WinHandler getWinHandler() {
@@ -181,7 +210,38 @@ public class XServer {
         return null;
     }
 
+    /** Optional input retarget (Gamescope mode): every Android-side capture point funnels through these five inject* methods, so this one seam retargets them all. */
+    public interface InputEventSink {
+        void pointerMove(int x, int y);
+        void pointerMoveDelta(int dx, int dy);
+        void pointerButton(Pointer.Button button, boolean pressed);
+        void keyPress(XKeycode xKeycode, int keysym);
+        void keyRelease(XKeycode xKeycode);
+    }
+
+    private InputEventSink inputEventSink;
+
+    public void setInputEventSink(InputEventSink sink) {
+        inputEventSink = sink;
+    }
+
+    public InputEventSink getInputEventSink() {
+        return inputEventSink;
+    }
+
     public void injectPointerMove(int x, int y) {
+        InputEventSink sink = inputEventSink;
+        if (sink != null) {
+            try (XLock lock = lock(Lockable.WINDOW_MANAGER, Lockable.INPUT_DEVICE)) {
+                // The seat's cursor stops at the screen edges, so a position past them (a touch in a letterbox bar) stops there too.
+                x = Math.max(0, Math.min(x, screenInfo.width - 1));
+                y = Math.max(0, Math.min(y, screenInfo.height - 1));
+                pointer.setX(x);
+                pointer.setY(y);
+                sink.pointerMove(x, y);
+            }
+            return;
+        }
         try (XLock lock = lock(Lockable.WINDOW_MANAGER, Lockable.INPUT_DEVICE)) {
             pointer.setPosition(x, y);
         }
@@ -190,6 +250,16 @@ public class XServer {
     public void injectPointerMoveDelta(int dx, int dy) {
         if (dx == 0 && dy == 0) return;
 
+        InputEventSink sink = inputEventSink;
+        if (sink != null) {
+            try (XLock lock = lock(Lockable.WINDOW_MANAGER, Lockable.INPUT_DEVICE)) {
+                pointer.setX(Math.max(0, Math.min(pointer.getX() + dx, screenInfo.width - 1)));
+                pointer.setY(Math.max(0, Math.min(pointer.getY() + dy, screenInfo.height - 1)));
+                sink.pointerMoveDelta(dx, dy);
+            }
+            return;
+        }
+
         WinHandler handler = winHandler;
         if (relativeMouseMovement && handler != null) {
             handler.mouseEvent(MouseEventFlags.MOVE, dx, dy, 0);
@@ -197,8 +267,9 @@ public class XServer {
         }
 
         try (XLock lock = lock(Lockable.WINDOW_MANAGER, Lockable.INPUT_DEVICE)) {
+            ScreenInfo screen = getEffectiveScreenInfo();
             int minX = 0, minY = 0;
-            int maxX = screenInfo.width - 1, maxY = screenInfo.height - 1;
+            int maxX = screen.width - 1, maxY = screen.height - 1;
             short clampedX = 0, clampedY = 0;
 
             // ClipCursor
@@ -218,28 +289,15 @@ public class XServer {
                 // Do NOT remove without confirming no regressions with:
                 // - Games that rely on XWarpPointer (see WindowRequests.java:warpPointer)
                 // - Games that call ClipCursor and happen to work well with this workaround
-                short softMarginX = (short)(screenInfo.width * 0.05f);
-                short softMarginY = (short)(screenInfo.height * 0.05f);
-                short x = (short)Mathf.clamp(pointer.getX() + dx, -softMarginX, screenInfo.width - 1 + softMarginX);
-                short y = (short)Mathf.clamp(pointer.getY() + dy, -softMarginY, screenInfo.height - 1 + softMarginY);
+                short softMarginX = (short)(screen.width * 0.05f);
+                short softMarginY = (short)(screen.height * 0.05f);
+                short x = (short)Mathf.clamp(pointer.getX() + dx, -softMarginX, maxX + softMarginX);
+                short y = (short)Mathf.clamp(pointer.getY() + dy, -softMarginY, maxY + softMarginY);
 
                 pointer.setPosition(x, y);
 
-                clampedX = x;
-                clampedY = y;
-
-                if (x < 0) {
-                    clampedX = 0;
-                }
-                else if (x > screenInfo.width - 1) {
-                    clampedX = (short) (screenInfo.width - 1);
-                }
-                if (y < 0) {
-                    clampedY = 0;
-                }
-                else if (y > screenInfo.height - 1) {
-                    clampedY = (short) (screenInfo.height - 1);
-                }
+                clampedX = (short)Mathf.clamp(x, 0, maxX);
+                clampedY = (short)Mathf.clamp(y, 0, maxY);
 
                 pointer.setX(clampedX);
                 pointer.setY(clampedY);
@@ -252,6 +310,14 @@ public class XServer {
     }
 
     public void injectPointerButtonPress(Pointer.Button buttonCode) {
+        InputEventSink sink = inputEventSink;
+        if (sink != null) {
+            try (XLock lock = lock(Lockable.WINDOW_MANAGER, Lockable.INPUT_DEVICE)) {
+                pointer.getButtonMask().set(buttonCode.flag(), true);
+                sink.pointerButton(buttonCode, true);
+            }
+            return;
+        }
         try (XLock lock = lock(Lockable.WINDOW_MANAGER, Lockable.INPUT_DEVICE)) {
             pointer.setButton(buttonCode, true);
 
@@ -262,6 +328,14 @@ public class XServer {
     }
 
     public void injectPointerButtonRelease(Pointer.Button buttonCode) {
+        InputEventSink sink = inputEventSink;
+        if (sink != null) {
+            try (XLock lock = lock(Lockable.WINDOW_MANAGER, Lockable.INPUT_DEVICE)) {
+                pointer.getButtonMask().set(buttonCode.flag(), false);
+                sink.pointerButton(buttonCode, false);
+            }
+            return;
+        }
         try (XLock lock = lock(Lockable.WINDOW_MANAGER, Lockable.INPUT_DEVICE)) {
             pointer.setButton(buttonCode, false);
 
@@ -276,15 +350,58 @@ public class XServer {
     }
 
     public void injectKeyPress(XKeycode xKeycode, int keysym) {
+        InputEventSink sink = inputEventSink;
+        if (sink != null) {
+            try (XLock lock = lock(Lockable.WINDOW_MANAGER, Lockable.INPUT_DEVICE)) {
+                sink.keyPress(xKeycode, keysym);
+            }
+            return;
+        }
         try (XLock lock = lock(Lockable.WINDOW_MANAGER, Lockable.INPUT_DEVICE)) {
             keyboard.setKeyPress(xKeycode.getId(), keysym);
         }
     }
 
     public void injectKeyRelease(XKeycode xKeycode) {
+        InputEventSink sink = inputEventSink;
+        if (sink != null) {
+            try (XLock lock = lock(Lockable.WINDOW_MANAGER, Lockable.INPUT_DEVICE)) {
+                sink.keyRelease(xKeycode);
+            }
+            return;
+        }
         try (XLock lock = lock(Lockable.WINDOW_MANAGER, Lockable.INPUT_DEVICE)) {
             keyboard.setKeyRelease(xKeycode.getId());
         }
+    }
+
+    /**
+     * Types a character the way a keyboard layout that has it would: with its key on the keymap (and Shift), or else on a
+     * spare keycode remapped to its keysym (Keyboard.lendKeycode), which is how soft keyboard text in any script reaches
+     * the game. False for control characters, which no keysym types, and for characters with no key in Gamescope mode,
+     * whose seat takes evdev key codes, which can't carry a keysym.
+     */
+    public boolean injectCharacter(int codePoint) {
+        int keysym = Keyboard.keysymForCodePoint(codePoint);
+        if (keysym == 0) return false;
+
+        XKeycode xKeycode = keyboard.keyFor(keysym);
+        if (xKeycode != null) {
+            boolean shift = keyboard.isShifted(xKeycode, keysym);
+            if (shift) injectKeyPress(XKeycode.KEY_SHIFT_L);
+            injectKeyPress(xKeycode);
+            injectKeyRelease(xKeycode);
+            if (shift) injectKeyRelease(XKeycode.KEY_SHIFT_L);
+            return true;
+        }
+
+        if (inputEventSink != null) return false;
+        try (XLock lock = lock(Lockable.WINDOW_MANAGER, Lockable.INPUT_DEVICE)) {
+            byte keycode = keyboard.lendKeycode(keysym);
+            keyboard.setKeyPress(keycode, keysym);
+            keyboard.setKeyRelease(keycode);
+        }
+        return true;
     }
 
     private void registerExtension(Extension ext, int[] nextEventId, int[] nextErrorId) {
@@ -340,4 +457,25 @@ public class XServer {
         return false;
     }
 
+    public boolean isDesktopWindow(Window window) {
+        return window != null && window.getParent() == windowManager.rootWindow && !window.attributes.isOverrideRedirect() && window.getClassName().contains("explorer.exe");
+    }
+
+    public ScreenInfo getEffectiveScreenInfo() {
+        if (locks.get(Lockable.WINDOW_MANAGER).isHeldByCurrentThread()) effectiveScreenInfo = computeEffectiveScreenInfo();
+        return effectiveScreenInfo;
+    }
+
+    private ScreenInfo computeEffectiveScreenInfo() {
+        try (XLock lock = lock(Lockable.WINDOW_MANAGER)) {
+            for (Window child : windowManager.rootWindow.getChildren()) {
+                if (!child.attributes.isMapped() || !isDesktopWindow(child)) continue;
+                short width = child.getWidth(), height = child.getHeight();
+                boolean fits = width >= 320 && height >= 200 && width <= screenInfo.width && height <= screenInfo.height;
+                if (fits && (width < screenInfo.width || height < screenInfo.height)) return new ScreenInfo(width, height);
+                break;
+            }
+        }
+        return screenInfo;
+    }
 }

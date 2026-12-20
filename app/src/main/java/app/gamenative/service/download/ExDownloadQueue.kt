@@ -34,6 +34,7 @@ internal object ExDownloadQueue {
         val dlcGameIds: List<Int>,
         val installPath: String?,
         val containerLanguage: String?,
+        val dlcOnly: Boolean = false,
         val identity: DownloadIdentity = DownloadIdentity.Store(requireNotNull(gameSource),gameId),
     )
 
@@ -73,7 +74,7 @@ internal object ExDownloadQueue {
                                 emptyList(),
                                 null,
                                 null,
-                                DownloadIdentity.Manual(jobId),
+                                identity = DownloadIdentity.Manual(jobId),
                             ),
                         )
                     signalQueueChanged()
@@ -101,6 +102,7 @@ internal object ExDownloadQueue {
         dlcGameIds: List<Int> = emptyList(),
         installPath: String? = null,
         containerLanguage: String? = null,
+        dlcOnly: Boolean = false,
     ) {
         val key = makeKey(gameSource, gameId)
         val accepted = synchronized(queueLock) {
@@ -111,7 +113,7 @@ internal object ExDownloadQueue {
                 current?.entry?.downloadInfo != null && current.entry.downloadInfo !== downloadInfo -> false
                 else -> {
                     val ticket = current?.ticket ?: slots.enqueue(key)
-                    registeredDownloads[key] = QueuedDownload(ticket, DownloadEntry(gameSource, gameId, downloadInfo, dlcGameIds, installPath, containerLanguage))
+                    registeredDownloads[key] = QueuedDownload(ticket, DownloadEntry(gameSource, gameId, downloadInfo, dlcGameIds, installPath, containerLanguage, dlcOnly))
                     if (!slots.isActive(ticket)) downloadInfo.updateStatusMessage("Queued")
                     signalQueueChanged()
                     true
@@ -225,7 +227,8 @@ internal object ExDownloadQueue {
                 GameSource.STEAM -> SteamService.downloadApp(entry.gameId.toInt(), SteamService.resumeModeFor(entry.gameId.toInt()))
                 GameSource.AMAZON -> AmazonService.downloadGame(localizedContext, entry.gameId, requireNotNull(entry.installPath)).getOrThrow()
                 GameSource.GOG -> GOGService.downloadGame(localizedContext, entry.gameId, requireNotNull(entry.installPath), requireNotNull(entry.containerLanguage)).getOrThrow()
-                GameSource.EPIC -> EpicService.downloadGame(localizedContext, entry.gameId.toInt(), entry.dlcGameIds, requireNotNull(entry.installPath), requireNotNull(entry.containerLanguage)).getOrThrow()
+                GameSource.EPIC -> EpicService.downloadGame(localizedContext, entry.gameId.toInt(), entry.dlcGameIds, requireNotNull(entry.installPath), requireNotNull(entry.containerLanguage), entry.dlcOnly).getOrThrow()
+                GameSource.EA, GameSource.UBISOFT -> app.gamenative.service.store.StoreGames.download(context, entry.gameId.toInt()).getOrThrow()
                 GameSource.CUSTOM_GAME, null -> null
             } ?: throw IllegalStateException("Store could not start the queued download")
             val stillOwned = synchronized(queueLock) {
@@ -257,6 +260,11 @@ internal object ExDownloadQueue {
             if (retired) queueScope.launch { resumeNextDownload(context.applicationContext) }
         }
     }
+
+    fun rememberedDlcSelection(gameSource: GameSource, gameId: String): Pair<List<Int>, Boolean>? =
+        synchronized(queueLock) {
+            registeredDownloads[makeKey(gameSource, gameId)]?.entry?.let { it.dlcGameIds to it.dlcOnly }
+        }
 
     fun isPaused(gameSource: GameSource, gameId: String): Boolean = synchronized(queueLock) {
         registeredDownloads[makeKey(gameSource, gameId)]?.let {

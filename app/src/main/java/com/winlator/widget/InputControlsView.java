@@ -15,12 +15,14 @@ import android.graphics.PorterDuff;
 import android.graphics.PorterDuffColorFilter;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
+import android.os.SystemClock;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewConfiguration;
 import android.widget.FrameLayout;
+import android.util.Log;
 import android.util.SparseArray;
 import android.util.SparseBooleanArray;
 
@@ -56,6 +58,8 @@ import java.util.TimerTask;
 
 public class InputControlsView extends View {
     private static final long SHOOTER_SPRINT_TAP_DURATION_MS = 120;
+    // Sprint ends a little inside the outer ring, so a finger resting on its edge doesn't chatter.
+    private static final float SHOOTER_SPRINT_RELEASE_MARGIN = 0.05f;
     public static final float DEFAULT_OVERLAY_OPACITY = 0.4f;
     private static final int SEQUENCE_PRESS_MS = 80;
     // LX, LY, RX, RY - the leading entries of the axis array processed in processJoystickInput
@@ -75,15 +79,18 @@ public class InputControlsView extends View {
     private float offsetX;
     private float offsetY;
     private ControlElement selectedElement;
-    private ControlsProfile profile;
+    private volatile ControlsProfile profile;
     // Retained while the overlay controls are hidden so gyro can keep targeting the active gamepad.
     private ControlsProfile gyroProfile;
     private float overlayOpacity = DEFAULT_OVERLAY_OPACITY;
     private TouchpadView touchpadView;
     private XServer xServer;
+    // receives binding presses in html5 mode, where xServer is null.
+    private Html5BindingSink html5BindingSink;
     private final Bitmap[] icons = new Bitmap[40];
     private Timer mouseMoveTimer;
     private final PointF mouseMoveOffset = new PointF();
+    private final Object mouseMoveStateLock = new Object();
     private final PointF mouseMoveRemainder = new PointF();
     private boolean showTouchscreenControls = true;
 
@@ -128,6 +135,8 @@ public class InputControlsView extends View {
     private boolean containerShooterModeRuntime = false; // runtime toggle state
 
     private final GyroController gyroController;
+    private final GyroInputPriority gyroInputPriority = new GyroInputPriority();
+    private volatile int gyroPriority = GyroSettings.PRIORITY_COMBINED;
     private volatile boolean gyroEnabled;
     private volatile int gyroMode = GyroSettings.MODE_DISABLED;
     private volatile boolean gyroActive;
@@ -187,6 +196,11 @@ public class InputControlsView extends View {
             public void onGyroActiveChanged(boolean active) {
                 gyroActive = active;
                 postInvalidateOnAnimation();
+            }
+
+            @Override
+            public boolean shouldSendGyroMouseMovement() {
+                return gyroInputPriority.allowGyroMouse(SystemClock.uptimeMillis());
             }
         });
         lookThroughTouchSlop = ViewConfiguration.get(context).getScaledTouchSlop();
@@ -429,10 +443,12 @@ public class InputControlsView extends View {
                 this.profile = preserveOverlayVisibility && !overlayProfileVisible ? null : profile;
                 this.gyroProfile = profile;
                 GamepadState state = profile.getGamepadState();
-                baseThumbLX = Mathf.clamp(state.thumbLX - gyroThumbLX, -1f, 1f);
-                baseThumbLY = Mathf.clamp(state.thumbLY - gyroThumbLY, -1f, 1f);
-                baseThumbRX = Mathf.clamp(state.thumbRX - gyroThumbRX, -1f, 1f);
-                baseThumbRY = Mathf.clamp(state.thumbRY - gyroThumbRY, -1f, 1f);
+                if (profileChanged || gyroPriority == GyroSettings.PRIORITY_COMBINED) {
+                    baseThumbLX = Mathf.clamp(state.thumbLX - gyroThumbLX, -1f, 1f);
+                    baseThumbLY = Mathf.clamp(state.thumbLY - gyroThumbLY, -1f, 1f);
+                    baseThumbRX = Mathf.clamp(state.thumbRX - gyroThumbRX, -1f, 1f);
+                    baseThumbRY = Mathf.clamp(state.thumbRY - gyroThumbRY, -1f, 1f);
+                }
                 deselectAllElements();
             }
             else {
@@ -440,6 +456,8 @@ public class InputControlsView extends View {
                 this.gyroProfile = null;
             }
         }
+
+        if (profileChanged || profile == null) stopMouseMoveTimer();
 
         onControlsProfileContentChanged(profileChanged);
         gyroController.setHasProfile(profile != null);
@@ -451,6 +469,7 @@ public class InputControlsView extends View {
         synchronized (this) {
             this.profile = null;
         }
+        stopMouseMoveTimer();
     }
 
     /** Re-evaluates latched gyro activation after the active profile is edited in place. */
@@ -500,6 +519,8 @@ public class InputControlsView extends View {
         if (settings == null) return;
         GyroSettings normalized = settings.normalized();
         gyroMode = normalized.getMode();
+        gyroPriority = normalized.getInputPriority();
+        gyroInputPriority.setSettings(normalized);
         gyroEnabled = gyroMode != GyroSettings.MODE_DISABLED;
         gyroController.setSettings(normalized);
     }
@@ -555,6 +576,15 @@ public class InputControlsView extends View {
 
     public void setTouchpadView(TouchpadView touchpadView) {
         this.touchpadView = touchpadView;
+        if (touchpadView != null) touchpadView.setMouseMovementListener(this::onTouchMouseMovement);
+    }
+
+    public void setPhysicalMouseMoving(Object source, boolean moving) {
+        gyroInputPriority.setManualMouseMoving(source, moving);
+    }
+
+    private void onTouchMouseMovement(float x, float y) {
+        gyroInputPriority.onTouchMouseMovement(x, y, SystemClock.uptimeMillis());
     }
 
     public XServer getXServer() {
@@ -567,6 +597,14 @@ public class InputControlsView extends View {
         createMouseMoveTimer();
     }
 
+    public Html5BindingSink getHtml5BindingSink() {
+        return html5BindingSink;
+    }
+
+    public void setHtml5BindingSink(Html5BindingSink sink) {
+        this.html5BindingSink = sink;
+    }
+
     public int getMaxWidth() {
         return (int)Mathf.roundTo(getWidth(), snappingSize);
     }
@@ -575,8 +613,7 @@ public class InputControlsView extends View {
     protected void onDetachedFromWindow() {
         cancelTouchRouting();
         gyroController.onDetachedFromWindow();
-        if (mouseMoveTimer != null)
-            mouseMoveTimer.cancel();
+        stopMouseMoveTimer();
         super.onDetachedFromWindow();
     }
 
@@ -590,28 +627,46 @@ public class InputControlsView extends View {
         return (int)Mathf.roundTo(getHeight(), snappingSize);
     }
 
-    private void createMouseMoveTimer() {
-        if (profile != null && mouseMoveTimer == null) {
-            final float cursorSpeed = profile.getCursorSpeed();
+    private synchronized void createMouseMoveTimer() {
+        // html5 has no xServer; the timer would NPE on its first tick. html5 gets MOUSE_MOVE via the sink.
+        if (profile != null && mouseMoveTimer == null && xServer != null) {
             mouseMoveTimer = new Timer();
             mouseMoveTimer.schedule(new TimerTask() {
                 @Override
                 public void run() {
-                    if (mouseMoveOffset.x == 0f) mouseMoveRemainder.x = 0f;
-                    if (mouseMoveOffset.y == 0f) mouseMoveRemainder.y = 0f;
-                    if (mouseMoveOffset.x == 0f && mouseMoveOffset.y == 0f) return;
+                    synchronized (mouseMoveStateLock) {
+                        ControlsProfile currentProfile = profile;
+                        if (currentProfile == null) return;
 
-                    float scaledX = mouseMoveOffset.x * 10 * cursorSpeed + mouseMoveRemainder.x;
-                    float scaledY = mouseMoveOffset.y * 10 * cursorSpeed + mouseMoveRemainder.y;
-                    int deltaX = (int)scaledX;
-                    int deltaY = (int)scaledY;
-                    mouseMoveRemainder.set(scaledX - deltaX, scaledY - deltaY);
-                    if (deltaX != 0 || deltaY != 0) {
-                        xServer.injectPointerMoveDelta(deltaX, deltaY);
+                        if (mouseMoveOffset.x == 0f) mouseMoveRemainder.x = 0f;
+                        if (mouseMoveOffset.y == 0f) mouseMoveRemainder.y = 0f;
+                        if (mouseMoveOffset.x == 0f && mouseMoveOffset.y == 0f) return;
+
+                        float cursorSpeed = currentProfile.getCursorSpeed();
+                        float scaledX = mouseMoveOffset.x * 10 * cursorSpeed + mouseMoveRemainder.x;
+                        float scaledY = mouseMoveOffset.y * 10 * cursorSpeed + mouseMoveRemainder.y;
+                        int deltaX = (int)scaledX;
+                        int deltaY = (int)scaledY;
+                        mouseMoveRemainder.set(scaledX - deltaX, scaledY - deltaY);
+                        if (deltaX != 0 || deltaY != 0) {
+                            xServer.injectPointerMoveDelta(deltaX, deltaY);
+                        }
                     }
                 }
             }, 0, 1000 / 60);
         }
+    }
+
+    private synchronized void stopMouseMoveTimer() {
+        if (mouseMoveTimer != null) {
+            mouseMoveTimer.cancel();
+            mouseMoveTimer = null;
+        }
+        synchronized (mouseMoveStateLock) {
+            mouseMoveOffset.set(0, 0);
+            mouseMoveRemainder.set(0, 0);
+        }
+        gyroInputPriority.setManualMouseMoving(mouseMoveOffset, false);
     }
 
     private void processJoystickInput(ExternalController controller) {
@@ -979,7 +1034,8 @@ public class InputControlsView extends View {
         }
 
         float magnitude = (float)Math.sqrt(deltaX * deltaX + deltaY * deltaY);
-        boolean shouldSprint = magnitude >= shooterModeConfig.getOuterRingSprintThreshold();
+        float threshold = shooterModeConfig.getOuterRingSprintThreshold();
+        boolean shouldSprint = magnitude >= (shooterSprintActive ? threshold - SHOOTER_SPRINT_RELEASE_MARGIN : threshold);
         if (shooterModeConfig.getOuterRingSprintPressMode()) {
             if (shouldSprint && !shooterSprintActive) {
                 tapShooterSprintBinding();
@@ -1048,8 +1104,15 @@ public class InputControlsView extends View {
         for (int i = 0; i < 4; i++) {
             float value = (i == 1 || i == 3) ? deltaX : deltaY;
             value = getStickOutputValue(value, deadzone, sensitivity);
-            handleInputEvent(bindings[i], true, value);
-            rightJoystickStates[i] = true;
+            // html5 only: a zero value goes out as a release, not a press -- the html5 sink reads a
+            // press with offset 0 as a digital tap (full deflection). wine keeps master's behavior.
+            if (value != 0f || xServer != null) {
+                handleInputEvent(bindings[i], true, value);
+                rightJoystickStates[i] = true;
+            } else if (rightJoystickStates[i]) {
+                handleInputEvent(bindings[i], false, 0f);
+                rightJoystickStates[i] = false;
+            }
         }
         invalidate();
     }
@@ -1141,21 +1204,34 @@ public class InputControlsView extends View {
         Binding[] bindings = getJoystickBindings(movementType);
 
         float analogDeadzone = getMovementJoystickDeadzone();
-        float digitalDeadzone = ControlElement.STICK_DEAD_ZONE;
         float sensitivity = getMovementStickSensitivity();
         boolean[] newStates = {
-            deltaY <= -digitalDeadzone,   // up
-            deltaX >= digitalDeadzone,    // right
-            deltaY >= digitalDeadzone,    // down
-            deltaX <= -digitalDeadzone    // left
+            ControlElement.isStickDirectionActive(-deltaY, joystickStates[0], !bindings[0].isAnalog()), // up
+            ControlElement.isStickDirectionActive(deltaX, joystickStates[1], !bindings[1].isAnalog()),  // right
+            ControlElement.isStickDirectionActive(deltaY, joystickStates[2], !bindings[2].isAnalog()),  // down
+            ControlElement.isStickDirectionActive(-deltaX, joystickStates[3], !bindings[3].isAnalog())  // left
         };
+
+        // Release before press.
+        for (int i = 0; i < 4; i++) {
+            if (!bindings[i].isGamepad() && joystickStates[i] && !newStates[i]) {
+                handleInputEvent(bindings[i], false);
+                joystickStates[i] = false;
+            }
+        }
 
         for (int i = 0; i < 4; i++) {
             float value = (i == 1 || i == 3) ? deltaX : deltaY;
             if (bindings[i].isGamepad()) {
                 value = getStickOutputValue(value, analogDeadzone, sensitivity);
-                handleInputEvent(bindings[i], true, value);
-                joystickStates[i] = true;
+                // html5 only: zero goes out as a release, not a press -- see handleRightJoystickMove
+                if (value != 0f || xServer != null) {
+                    handleInputEvent(bindings[i], true, value);
+                    joystickStates[i] = true;
+                } else if (joystickStates[i]) {
+                    handleInputEvent(bindings[i], false, 0f);
+                    joystickStates[i] = false;
+                }
             } else {
                 if (newStates[i] != joystickStates[i]) {
                     handleInputEvent(bindings[i], newStates[i]);
@@ -1369,6 +1445,7 @@ public class InputControlsView extends View {
                 scaledDy = lookSmoothY;
             }
 
+            onTouchMouseMovement(scaledDx, scaledDy);
             lookAccumX += scaledDx;
             lookAccumY += scaledDy;
             int moveX = (int)lookAccumX;
@@ -1427,6 +1504,10 @@ public class InputControlsView extends View {
         // Drawing-only profile previews have no touchpad or X server. Disabled views
         // must leave gestures to their parent (including scrolling over the preview).
         if (!isEnabled()) return false;
+        // html5 mode has no sister TouchpadView: unhandled touches must reach the WebView underneath.
+        boolean html5Mode = touchpadView == null;
+        boolean anyHandled = false;
+
         if (editMode && readyToDraw) {
             switch (event.getAction()) {
                 case MotionEvent.ACTION_DOWN: {
@@ -1460,6 +1541,7 @@ public class InputControlsView extends View {
                     break;
                 }
             }
+            return true;
         }
 
         if (!editMode && profile != null) {
@@ -1467,7 +1549,7 @@ public class InputControlsView extends View {
             int pointerId = event.getPointerId(actionIndex);
             int actionMasked = event.getActionMasked();
             boolean handled = false;
-            boolean touchscreenMode = touchpadView.isTouchscreenMode();
+            boolean touchscreenMode = touchpadView != null && touchpadView.isTouchscreenMode();
             if (touchscreenMode && lookThroughPointerState.isActive()) {
                 cancelTouchRouting();
             }
@@ -1481,11 +1563,14 @@ public class InputControlsView extends View {
                     // Shooter mode intercept (use containerShooterMode so toggle button is always reachable)
                     if ((shooterModeActive || containerShooterMode)
                             && handleShooterTouchDown(pointerId, x, y, !touchscreenMode)) {
+                        anyHandled = true;
                         break;
                     }
 
-                    touchpadView.setPointerButtonLeftEnabled(true);
-                    touchpadView.setPointerButtonRightEnabled(true);
+                    if (touchpadView != null) {
+                        touchpadView.setPointerButtonLeftEnabled(true);
+                        touchpadView.setPointerButtonRightEnabled(true);
+                    }
                     boolean lookThroughCandidate = false;
                     for (ControlElement element : profile.getElements()) {
                         if (element.handleTouchDown(pointerId, x, y)) {
@@ -1498,10 +1583,10 @@ public class InputControlsView extends View {
                                 lookThroughCandidate = true;
                             }
                         }
-                        if (element.getBindingAt(0) == Binding.MOUSE_LEFT_BUTTON) {
+                        if (touchpadView != null && element.getBindingAt(0) == Binding.MOUSE_LEFT_BUTTON) {
                             touchpadView.setPointerButtonLeftEnabled(false);
                         }
-                        if (element.getBindingAt(0) == Binding.MOUSE_RIGHT_BUTTON) {
+                        if (touchpadView != null && element.getBindingAt(0) == Binding.MOUSE_RIGHT_BUTTON) {
                             touchpadView.setPointerButtonRightEnabled(false);
                         }
                     }
@@ -1513,12 +1598,13 @@ public class InputControlsView extends View {
                                 touchpadPointers.size() > 0
                         );
                     }
-                    if (!handled) {
+                    if (!handled && touchpadView != null) {
                         if (!lookThroughPointerState.isActive()) {
                             touchpadPointers.put(pointerId, true);
                             touchpadView.onTouchEvent(event);
                         }
                     }
+                    if (handled) anyHandled = true;
                     break;
                 }
                 case MotionEvent.ACTION_MOVE: {
@@ -1529,12 +1615,16 @@ public class InputControlsView extends View {
                         // Shooter mode intercept per pointer
                         if (shooterModeActive || containerShooterModeRuntime) {
                             int pid = event.getPointerId(i);
-                            if (handleShooterTouchMovePointer(pid, x, y)) continue;
+                            if (handleShooterTouchMovePointer(pid, x, y)) {
+                                anyHandled = true;
+                                continue;
+                            }
                             // Non-intercepted pointer in shooter mode: try elements with correct ID
                             handled = false;
                             for (ControlElement element : profile.getElements()) {
                                 if (element.handleTouchMove(pid, x, y)) handled = true;
                             }
+                            if (handled) anyHandled = true;
                             continue;
                         }
 
@@ -1543,7 +1633,7 @@ public class InputControlsView extends View {
                         for (ControlElement element : profile.getElements()) {
                             if (element.handleTouchMove(pid, x, y)) handled = true;
                         }
-                        if (lookThroughPointerState.owns(pid)) {
+                        if (touchpadView != null && lookThroughPointerState.owns(pid)) {
                             LookThroughPointerState.Delta delta = lookThroughPointerState.move(
                                     pid,
                                     x,
@@ -1554,8 +1644,11 @@ public class InputControlsView extends View {
                                 touchpadView.movePointerFromLookThrough(delta.x, delta.y);
                             }
                         }
+                        if (handled) anyHandled = true;
                     }
-                    if (!(shooterModeActive || containerShooterModeRuntime) && touchpadPointers.size() > 0) {
+                    if (touchpadView != null
+                            && !(shooterModeActive || containerShooterModeRuntime)
+                            && touchpadPointers.size() > 0) {
                         touchpadView.onTouchEvent(event);
                     }
                     break;
@@ -1588,9 +1681,10 @@ public class InputControlsView extends View {
                         }
                     }
                     for (ControlElement element : profile.getElements()) if (element.handleTouchUp(pointerId)) handled = true;
-                    if (touchpadPointers.get(pointerId)) touchpadView.onTouchEvent(event);
+                    if (touchpadView != null && touchpadPointers.get(pointerId)) touchpadView.onTouchEvent(event);
                     lookThroughPointerState.release(pointerId);
                     touchpadPointers.delete(pointerId);
+                    if (handled) anyHandled = true;
                     break;
             }
 
@@ -1602,6 +1696,8 @@ public class InputControlsView extends View {
                 winHandler.sendVirtualGamepadState(state);
             }
         }
+        // wine's sister TouchpadView absorbs whatever ICV didn't claim; html5 must pass it to the WebView.
+        if (html5Mode) return anyHandled;
         return true;
     }
 
@@ -1781,6 +1877,16 @@ public class InputControlsView extends View {
                 ExternalController controller = winHandler.getCurrentController();
                 if (controller != null) controller.state.copy(state);
             }
+
+            // the sink writes the SAME profile.gamepadState physical KeyEvents do.
+            if (xServer == null && html5BindingSink != null) {
+                html5BindingSink.onBinding(binding, isActionDown, offset);
+            } else if (xServer == null) {
+                // wiring race: the touch landed before the sink was set. warn in release too, or the swallowed
+                // input looks like an overlay bug.
+                Log.w("InputControlsView",
+                    "dropped " + binding.name() + " (html5 mode, sink=null)");
+            }
         }
         else {
             if (binding == Binding.SHOW_KEYBOARD) {
@@ -1806,14 +1912,29 @@ public class InputControlsView extends View {
                 return;
             }
             else if (binding == Binding.MOUSE_MOVE_LEFT || binding == Binding.MOUSE_MOVE_RIGHT) {
-                mouseMoveOffset.x = isActionDown ? (offset != 0 ? offset : (binding == Binding.MOUSE_MOVE_LEFT ? -1 : 1)) : 0;
+                synchronized (mouseMoveStateLock) {
+                    mouseMoveOffset.x = isActionDown ? (offset != 0 ? offset : (binding == Binding.MOUSE_MOVE_LEFT ? -1 : 1)) : 0;
+                    if (mouseMoveOffset.x == 0f) mouseMoveRemainder.x = 0f;
+                }
+                gyroInputPriority.setManualMouseMoving(mouseMoveOffset, mouseMoveOffset.x != 0f || mouseMoveOffset.y != 0f);
                 if (isActionDown) createMouseMoveTimer();
+                if (xServer == null && html5BindingSink != null) {
+                    html5BindingSink.onBinding(binding, isActionDown, offset);
+                }
             }
             else if (binding == Binding.MOUSE_MOVE_DOWN || binding == Binding.MOUSE_MOVE_UP) {
-                mouseMoveOffset.y = isActionDown ? (offset != 0 ? offset : (binding == Binding.MOUSE_MOVE_UP ? -1 : 1)) : 0;
+                synchronized (mouseMoveStateLock) {
+                    mouseMoveOffset.y = isActionDown ? (offset != 0 ? offset : (binding == Binding.MOUSE_MOVE_UP ? -1 : 1)) : 0;
+                    if (mouseMoveOffset.y == 0f) mouseMoveRemainder.y = 0f;
+                }
+                gyroInputPriority.setManualMouseMoving(mouseMoveOffset, mouseMoveOffset.x != 0f || mouseMoveOffset.y != 0f);
                 if (isActionDown) createMouseMoveTimer();
+                if (xServer == null && html5BindingSink != null) {
+                    html5BindingSink.onBinding(binding, isActionDown, offset);
+                }
             }
             else {
+                if (xServer != null) {
                 Pointer.Button pointerButton = binding.getPointerButton();
                 if (isActionDown) {
                     if (pointerButton != null) {
@@ -1826,6 +1947,14 @@ public class InputControlsView extends View {
                         xServer.injectPointerButtonRelease(pointerButton);
                     }
                     else binding.inject(xServer, false);
+                    }
+                }
+                else if (html5BindingSink != null) {
+                    html5BindingSink.onBinding(binding, isActionDown, offset);
+                }
+                else {
+                    Log.w("InputControlsView", "no xServer or Html5BindingSink -- dropping " +
+                            binding.name() + " " + (isActionDown ? "down" : "up"));
                 }
             }
         }
@@ -1833,81 +1962,68 @@ public class InputControlsView extends View {
 
     /** Records a non-gyro stick contribution and returns it blended with the gyro value. */
     public synchronized float updateBaseStickAndGetMixedValue(Binding binding, boolean isActionDown, float offset) {
-        float base;
-        float gyro;
-        switch (binding) {
-            case GAMEPAD_LEFT_THUMB_UP:
-            case GAMEPAD_LEFT_THUMB_DOWN:
-                baseThumbLY = updateBaseAxis(baseThumbLY, binding == Binding.GAMEPAD_LEFT_THUMB_UP,
-                        isActionDown, offset);
-                base = baseThumbLY;
-                gyro = gyroThumbLY;
-                break;
-            case GAMEPAD_LEFT_THUMB_LEFT:
-            case GAMEPAD_LEFT_THUMB_RIGHT:
-                baseThumbLX = updateBaseAxis(baseThumbLX, binding == Binding.GAMEPAD_LEFT_THUMB_LEFT,
-                        isActionDown, offset);
-                base = baseThumbLX;
-                gyro = gyroThumbLX;
-                break;
-            case GAMEPAD_RIGHT_THUMB_UP:
-            case GAMEPAD_RIGHT_THUMB_DOWN:
-                baseThumbRY = updateBaseAxis(baseThumbRY, binding == Binding.GAMEPAD_RIGHT_THUMB_UP,
-                        isActionDown, offset);
-                base = baseThumbRY;
-                gyro = gyroThumbRY;
-                break;
-            case GAMEPAD_RIGHT_THUMB_LEFT:
-            case GAMEPAD_RIGHT_THUMB_RIGHT:
-                baseThumbRX = updateBaseAxis(baseThumbRX, binding == Binding.GAMEPAD_RIGHT_THUMB_LEFT,
-                        isActionDown, offset);
-                base = baseThumbRX;
-                gyro = gyroThumbRX;
-                break;
-            default:
-                return 0f;
-        }
-        return isGyroStickTarget(binding)
-                ? Mathf.clamp(base + gyro, -1f, 1f)
-                : (isActionDown ? offset : 0f);
+        return updateStickAndGetMixedValue(binding, isActionDown, offset, false, 0);
     }
 
     /** Records a physical stick contribution using the source axis' raw direction. */
     public synchronized float updatePhysicalStickAndGetMixedValue(
             Binding binding, boolean isActionDown, float offset, int sourceKeyCode) {
+        return updateStickAndGetMixedValue(binding, isActionDown, offset, true, sourceKeyCode);
+    }
+
+    private float updateStickAndGetMixedValue(
+            Binding binding, boolean isActionDown, float offset, boolean physical, int sourceKeyCode) {
         float base;
         float gyro;
         switch (binding) {
             case GAMEPAD_LEFT_THUMB_UP:
             case GAMEPAD_LEFT_THUMB_DOWN:
-                baseThumbLY = updatePhysicalBaseAxis(baseThumbLY, isActionDown, offset, sourceKeyCode);
+                baseThumbLY = physical ? updatePhysicalBaseAxis(baseThumbLY, isActionDown, offset, sourceKeyCode)
+                        : updateBaseAxis(baseThumbLY, binding == Binding.GAMEPAD_LEFT_THUMB_UP, isActionDown, offset);
                 base = baseThumbLY;
                 gyro = gyroThumbLY;
                 break;
             case GAMEPAD_LEFT_THUMB_LEFT:
             case GAMEPAD_LEFT_THUMB_RIGHT:
-                baseThumbLX = updatePhysicalBaseAxis(baseThumbLX, isActionDown, offset, sourceKeyCode);
+                baseThumbLX = physical ? updatePhysicalBaseAxis(baseThumbLX, isActionDown, offset, sourceKeyCode)
+                        : updateBaseAxis(baseThumbLX, binding == Binding.GAMEPAD_LEFT_THUMB_LEFT, isActionDown, offset);
                 base = baseThumbLX;
                 gyro = gyroThumbLX;
                 break;
             case GAMEPAD_RIGHT_THUMB_UP:
             case GAMEPAD_RIGHT_THUMB_DOWN:
-                baseThumbRY = updatePhysicalBaseAxis(baseThumbRY, isActionDown, offset, sourceKeyCode);
+                baseThumbRY = physical ? updatePhysicalBaseAxis(baseThumbRY, isActionDown, offset, sourceKeyCode)
+                        : updateBaseAxis(baseThumbRY, binding == Binding.GAMEPAD_RIGHT_THUMB_UP, isActionDown, offset);
                 base = baseThumbRY;
                 gyro = gyroThumbRY;
                 break;
             case GAMEPAD_RIGHT_THUMB_LEFT:
             case GAMEPAD_RIGHT_THUMB_RIGHT:
-                baseThumbRX = updatePhysicalBaseAxis(baseThumbRX, isActionDown, offset, sourceKeyCode);
+                baseThumbRX = physical ? updatePhysicalBaseAxis(baseThumbRX, isActionDown, offset, sourceKeyCode)
+                        : updateBaseAxis(baseThumbRX, binding == Binding.GAMEPAD_RIGHT_THUMB_LEFT, isActionDown, offset);
                 base = baseThumbRX;
                 gyro = gyroThumbRX;
                 break;
             default:
                 return 0f;
         }
-        return isGyroStickTarget(binding)
-                ? Mathf.clamp(base + gyro, -1f, 1f)
-                : (isActionDown ? offset : 0f);
+        return resolveBaseStickOutput(binding, isActionDown, offset, base, gyro);
+    }
+
+    private float resolveBaseStickOutput(Binding binding, boolean isActionDown, float offset, float base, float gyro) {
+        if (!isGyroStickTarget(binding)) return isActionDown ? offset : 0f;
+        if (gyroPriority == GyroSettings.PRIORITY_COMBINED) return Mathf.clamp(base + gyro, -1f, 1f);
+        boolean rightStick = gyroMode == GyroSettings.MODE_RIGHT_STICK;
+        // Priority affects the whole stick. Refresh the other axis even if gyro is unchanged.
+        refreshMixedStick(rightStick, false);
+        return mixStickAxis(rightStick, base, gyro);
+    }
+
+    private float mixStickAxis(boolean rightStick, float base, float gyro) {
+        int priority = gyroMode == (rightStick ? GyroSettings.MODE_RIGHT_STICK : GyroSettings.MODE_LEFT_STICK)
+                ? gyroPriority : GyroSettings.PRIORITY_COMBINED;
+        boolean baseMoving = rightStick ? baseThumbRX != 0f || baseThumbRY != 0f : baseThumbLX != 0f || baseThumbLY != 0f;
+        return GyroInputPriority.mixStickAxis(priority, base, gyro, baseMoving);
     }
 
     private static float updateBaseAxis(float current, boolean negativeDirection, boolean isActionDown, float offset) {
@@ -1964,6 +2080,7 @@ public class InputControlsView extends View {
 
     private void updateGyroMouse(int x, int y) {
         if (xServer == null || (x == 0 && y == 0)) return;
+        if (!gyroInputPriority.allowGyroMouse(SystemClock.uptimeMillis())) return;
         if (xServer.isRelativeMouseMovement()) {
             xServer.getWinHandler().mouseEvent(MouseEventFlags.MOVE, x, y, 0);
         }
@@ -1973,23 +2090,23 @@ public class InputControlsView extends View {
     }
 
     private synchronized void updateGyroStick(boolean rightStick, float x, float y) {
-        if (gyroProfile == null) return;
-        GamepadState state = gyroProfile.getGamepadState();
-        final float mixedX;
-        final float mixedY;
         if (rightStick) {
             gyroThumbRX = x;
             gyroThumbRY = y;
-            mixedX = Mathf.clamp(baseThumbRX + gyroThumbRX, -1f, 1f);
-            mixedY = Mathf.clamp(baseThumbRY + gyroThumbRY, -1f, 1f);
         }
         else {
             gyroThumbLX = x;
             gyroThumbLY = y;
-            mixedX = Mathf.clamp(baseThumbLX + gyroThumbLX, -1f, 1f);
-            mixedY = Mathf.clamp(baseThumbLY + gyroThumbLY, -1f, 1f);
         }
-        if (!state.updateThumbstick(rightStick, mixedX, mixedY)) return;
+        refreshMixedStick(rightStick, true);
+    }
+
+    private void refreshMixedStick(boolean rightStick, boolean send) {
+        if (gyroProfile == null) return;
+        GamepadState state = gyroProfile.getGamepadState();
+        float mixedX = rightStick ? mixStickAxis(true, baseThumbRX, gyroThumbRX) : mixStickAxis(false, baseThumbLX, gyroThumbLX);
+        float mixedY = rightStick ? mixStickAxis(true, baseThumbRY, gyroThumbRY) : mixStickAxis(false, baseThumbLY, gyroThumbLY);
+        if (!state.updateThumbstick(rightStick, mixedX, mixedY) || !send) return;
 
         WinHandler winHandler = xServer != null ? xServer.getWinHandler() : null;
         if (winHandler != null) {
@@ -2001,6 +2118,7 @@ public class InputControlsView extends View {
     }
 
     private synchronized void resetThumbContributions() {
+        gyroInputPriority.reset();
         ControlsProfile outgoingProfile = gyroProfile;
         baseThumbLX = 0f;
         baseThumbLY = 0f;

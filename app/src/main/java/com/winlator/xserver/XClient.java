@@ -6,6 +6,8 @@ import com.winlator.xconnector.XInputStream;
 import com.winlator.xconnector.XOutputStream;
 import com.winlator.xconnector.XStreamLock;
 import com.winlator.xserver.events.Event;
+import com.winlator.xserver.extensions.PresentExtension;
+import com.winlator.xserver.extensions.SyncExtension;
 import com.winlator.xserver.extensions.XInput2Extension;
 
 import java.io.IOException;
@@ -43,10 +45,14 @@ public class XClient implements XResourceManager.OnResourceLifecycleListener {
         resources.add(resource);
     }
 
+    /** Keeps cached interest consistent with active window listeners, including deselection. */
     public void setEventListenerForWindow(Window window, Bitmask eventMask) {
         EventListener eventListener = eventListeners.get(window);
         if (eventListener != null) window.removeEventListener(eventListener);
-        if (eventMask.isEmpty()) return;
+        if (eventMask.isEmpty()) {
+            eventListeners.remove(window);
+            return;
+        }
         eventListener = new EventListener(this, eventMask);
         eventListeners.put(window, eventListener);
         window.addEventListener(eventListener);
@@ -101,6 +107,12 @@ public class XClient implements XResourceManager.OnResourceLifecycleListener {
             xServer.pixmapManager.removeOnResourceLifecycleListener(this);
             xServer.graphicsContextManager.removeOnResourceLifecycleListener(this);
             xServer.cursorManager.removeOnResourceLifecycleListener(this);
+            if (xServer.isFreeExtensionResourcesOnClose()) {
+                PresentExtension present = xServer.getExtension(PresentExtension.MAJOR_OPCODE);
+                if (present != null) present.onClientDisconnected(this);
+                SyncExtension sync = xServer.getExtension(SyncExtension.MAJOR_OPCODE);
+                if (sync != null) sync.onClientDisconnected(this);
+            }
             xServer.resourceIDs.free(resourceIDBase);
         }
 

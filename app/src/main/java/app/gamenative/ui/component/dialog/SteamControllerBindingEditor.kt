@@ -19,14 +19,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Slider
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -69,6 +65,13 @@ import app.gamenative.steamcontroller.ScEditableProfile
 import app.gamenative.steamcontroller.ScEditableSet
 import app.gamenative.steamcontroller.ScProfile
 import app.gamenative.steamcontroller.ScSource
+import app.gamenative.ui.component.RingTextButton
+import app.gamenative.ui.component.ThemedSlider
+import app.gamenative.ui.theme.PluviaTheme
+import app.gamenative.ui.theme.ThemedAlertDialog
+import app.gamenative.ui.theme.ThemedDialogSurface
+import app.gamenative.ui.theme.ThemedDropdownMenu
+import app.gamenative.ui.theme.ThemedDropdownMenuItem
 import com.winlator.xserver.Pointer
 import com.winlator.xserver.XKeycode
 
@@ -121,7 +124,7 @@ fun SteamControllerBindingEditorDialog(containerId: String, onDismiss: () -> Uni
     var renamingMenu by remember { mutableStateOf<Pair<String, ScMenuLocation>?>(null) }
 
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        Surface(
+        ThemedDialogSurface(
             modifier = Modifier.fillMaxWidth(0.95f).heightIn(max = 640.dp).padding(8.dp),
             shape = MaterialTheme.shapes.large,
             color = MaterialTheme.colorScheme.surface,
@@ -151,6 +154,7 @@ fun SteamControllerBindingEditorDialog(containerId: String, onDismiss: () -> Uni
                 // Compact header: action-set chips sit at the top (title + long description moved out → Y = Help);
                 // the Set name / Layer / Default / Delete row moved into the scroll list so it doesn't sit fixed.
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    ScBackArrow(closeEditor)
                     Text("Action sets", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
                     ScButtonGlyph(TritonProtocol.BTN_LBUMPER, size = 22.dp)
                     ScButtonGlyph(TritonProtocol.BTN_RBUMPER, size = 22.dp)
@@ -282,7 +286,7 @@ fun SteamControllerBindingEditorDialog(containerId: String, onDismiss: () -> Uni
                         for (side in TriggerSide.entries) {
                             val open = { editingTrigger = side }
                             ScNavItem(nav, line = navLine, modifier = Modifier.fillMaxWidth(), onActivate = open) {
-                                DetailRow(side.label, summarizeTrigger(side.get(profile)), onClick = open)
+                                DetailRow(side.label, summarizeTrigger(side.get(profile), profile.buttons[side.clickSource.name]), onClick = open)
                             }
                             navLine++
                         }
@@ -377,14 +381,16 @@ fun SteamControllerBindingEditorDialog(containerId: String, onDismiss: () -> Uni
         )
     }
     if (showHelp) {
-        AlertDialog(
+        val helpScroll = rememberScrollState()
+        ThemedAlertDialog(
             onDismissRequest = { showHelp = false },
-            containerColor = MaterialTheme.colorScheme.surface,
+            modifier = Modifier.dialogScrollKeys(helpScroll),
+            containerColor = PluviaTheme.menuColor(MaterialTheme.colorScheme.surface),
             tonalElevation = 0.dp,
             shape = MaterialTheme.shapes.large,
             title = { Text("Steam Controller bindings — help") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Column(modifier = Modifier.verticalScroll(helpScroll), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     // Navigation controls are rendered from the fixed [ScMenuNav] table using the app's own Xbox
                     // glyphs, so they always match what the buttons actually do (and look like the rest of the app).
                     Text("Navigating this menu", style = MaterialTheme.typography.labelLarge)
@@ -400,7 +406,9 @@ fun SteamControllerBindingEditorDialog(containerId: String, onDismiss: () -> Uni
                     )
                 }
             },
-            confirmButton = { TextButton(onClick = { showHelp = false }) { Text("Close") } },
+            confirmButton = { RingTextButton(onClick = { showHelp = false }) { Text("Close") } },
+            titleContentColor = PluviaTheme.dialogTitleColor,
+            textContentColor = PluviaTheme.dialogTextColor,
         )
     }
 }
@@ -429,10 +437,30 @@ private enum class TriggerSide(val label: String, val defaultAxis: String, val c
         if (this == LEFT) p.copy(leftTrigger = t) else p.copy(rightTrigger = t)
 }
 
-private fun summarizeTrigger(t: EditTrigger?): String = when (t?.mode) {
-    null -> "Inherit (default)"
-    TriggerEditMode.AXIS -> "Axis: ${t.axis.removePrefix("GAMEPAD_")}"
-    TriggerEditMode.STAGED -> "Staged (soft/full)"
+/** Trigger row summary: what the trigger does (its stage commands and full-pull bind), with the analog axis as a
+ *  suffix, so a trigger bound to a key reads as that key rather than "Axis: R2". */
+private fun summarizeTrigger(t: EditTrigger?, click: EditBinding?): String {
+    // INHERIT counts: it's a kept advanced binding from a .vdf, and summarize() prints its description.
+    val bound = { b: EditBinding -> b.kind != OutputKind.NONE }
+    val parts = mutableListOf<String>()
+    if (t?.mode == TriggerEditMode.STAGED) {
+        if (bound(t.soft)) parts += "Soft: ${summarize(t.soft)}"
+        if (bound(t.full)) parts += "Deep: ${summarize(t.full)}"
+    }
+    if (click != null && bound(click)) parts += if (parts.isEmpty()) summarize(click) else "Click: ${summarize(click)}"
+    val axis = when (t?.axis) {
+        null -> null
+        "GAMEPAD_L2" -> "LT analog"
+        "GAMEPAD_R2" -> "RT analog"
+        else -> null
+    }
+    return when {
+        t == null && parts.isNotEmpty() -> "Inherit (default) · Click: ${summarize(click!!)}"
+        parts.isNotEmpty() -> parts.joinToString(" · ") + (axis?.let { " + $it" } ?: "")
+        axis != null -> axis
+        t == null -> "Inherit (default)"
+        else -> "Unbound"
+    }
 }
 
 private fun summarizeGyro(g: EditGyro?): String {
@@ -487,12 +515,12 @@ private fun TriggerPickerDialog(
         onApply(t, clickBind)
     }
 
-    AlertDialog(
+    ThemedAlertDialog(
         onDismissRequest = doApply,
-        containerColor = MaterialTheme.colorScheme.surface,
+        containerColor = PluviaTheme.menuColor(MaterialTheme.colorScheme.surface),
         tonalElevation = 0.dp,
         shape = MaterialTheme.shapes.large,
-        title = { Text("${side.label} behavior") },
+        title = { ScBackTitle("${side.label} behavior", onBack = doApply, style = MaterialTheme.typography.headlineSmall) },
         text = {
             ScNavDialogColumn(nav, onBack = doApply, modifier = Modifier.heightIn(max = 420.dp), scrollable = true) {
                 LabeledDropdown("Behavior", modeOptions, modeKey, nav = nav, navLine = 0) { modeKey = it }
@@ -508,32 +536,34 @@ private fun TriggerPickerDialog(
                     Spacer(Modifier.height(8.dp))
                     AnalogSlider("Soft-pull threshold", soft, 5, 95, "%", nav = nav, navLine = 2) { soft = it }
                     Spacer(Modifier.height(8.dp))
-                    AnalogSlider("Full-pull threshold", full, 5, 100, "%", nav = nav, navLine = 3) { full = it }
+                    AnalogSlider("Deep-pull threshold", full, 5, 100, "%", nav = nav, navLine = 3) { full = it }
                     Spacer(Modifier.height(8.dp))
                     // Each stage fires its own command at its threshold — tap to bind via the standard picker.
                     val openSoft = { pickingStage = "SOFT" }
                     val openFull = { pickingStage = "FULL" }
                     ScNavItem(nav, 4, modifier = Modifier.fillMaxWidth(), onActivate = openSoft) { DetailRow("Soft-pull command", summarize(softCmd), openSoft) }
-                    ScNavItem(nav, 5, modifier = Modifier.fillMaxWidth(), onActivate = openFull) { DetailRow("Full-pull command", summarize(fullCmd), openFull) }
+                    ScNavItem(nav, 5, modifier = Modifier.fillMaxWidth(), onActivate = openFull) { DetailRow("Deep-pull command", summarize(fullCmd), openFull) }
                 }
                 // Hardware full-pull digital click (the trigger's physical detent at max pull), folded in here — was a
                 // separate button row. Independent of the analog axis / staged commands above.
                 Spacer(Modifier.height(8.dp))
-                ScSectionHeader("Full-pull")
+                ScSectionHeader("Full pull (trigger click)")
                 val openClick = { editingClick = true }
                 ScNavItem(nav, 6, modifier = Modifier.fillMaxWidth(), onActivate = openClick) {
-                    DetailRow("Full-pull binding", summarize(clickBind), openClick)
+                    DetailRow("Click at the bottom of the pull", summarize(clickBind), openClick)
                 }
             }
         },
         confirmButton = {},
+        titleContentColor = PluviaTheme.dialogTitleColor,
+        textContentColor = PluviaTheme.dialogTextColor,
     )
 
     // Nested command picker for whichever stage is being bound (reuses the Phase-3 picker; no activator on a stage).
     pickingStage?.let { stage ->
         val isSoft = stage == "SOFT"
         BindingPickerDialog(
-            title = if (isSoft) "Soft-pull command" else "Full-pull command",
+            title = if (isSoft) "Soft-pull command" else "Deep-pull command",
             current = if (isSoft) softCmd else fullCmd,
             onDismiss = { pickingStage = null },
             onApply = { b -> if (isSoft) softCmd = b else fullCmd = b; pickingStage = null },
@@ -583,12 +613,12 @@ private fun GyroPickerDialog(current: EditGyro, onDismiss: () -> Unit, onApply: 
         ))
     }
 
-    AlertDialog(
+    ThemedAlertDialog(
         onDismissRequest = doApply,
-        containerColor = MaterialTheme.colorScheme.surface,
+        containerColor = PluviaTheme.menuColor(MaterialTheme.colorScheme.surface),
         tonalElevation = 0.dp,
         shape = MaterialTheme.shapes.large,
-        title = { Text("Gyro behavior") },
+        title = { ScBackTitle("Gyro behavior", onBack = doApply, style = MaterialTheme.typography.headlineSmall) },
         text = {
             ScNavDialogColumn(nav, onBack = doApply, modifier = Modifier.heightIn(max = 420.dp), scrollable = true) {
                 LabeledDropdown("Behavior", modeOptions, modeKey, nav = nav, navLine = 0) { modeKey = it }
@@ -656,6 +686,8 @@ private fun GyroPickerDialog(current: EditGyro, onDismiss: () -> Unit, onApply: 
             }
         },
         confirmButton = {},
+        titleContentColor = PluviaTheme.dialogTitleColor,
+        textContentColor = PluviaTheme.dialogTextColor,
     )
 }
 
@@ -669,12 +701,12 @@ private fun HapticsDialog(current: EditHaptics, onDismiss: () -> Unit, onApply: 
     // Auto-save: Back (B) / scrim commit the staged config — no Apply/Cancel row (matches the no-Save directive).
     val doApply = { onApply(current.copy(enabled = enabled, leftPadEnabled = left, rightPadEnabled = right, detentStep = detent)) }
 
-    AlertDialog(
+    ThemedAlertDialog(
         onDismissRequest = doApply,
-        containerColor = MaterialTheme.colorScheme.surface,
+        containerColor = PluviaTheme.menuColor(MaterialTheme.colorScheme.surface),
         tonalElevation = 0.dp,
         shape = MaterialTheme.shapes.large,
-        title = { Text("Haptics") },
+        title = { ScBackTitle("Haptics", onBack = doApply, style = MaterialTheme.typography.headlineSmall) },
         text = {
             ScNavDialogColumn(nav, onBack = doApply, modifier = Modifier.heightIn(max = 420.dp), scrollable = true) {
                 AnalogToggle("Haptics enabled", enabled, nav = nav, navLine = 0) { enabled = it }
@@ -692,12 +724,14 @@ private fun HapticsDialog(current: EditHaptics, onDismiss: () -> Unit, onApply: 
             }
         },
         confirmButton = {},
+        titleContentColor = PluviaTheme.dialogTitleColor,
+        textContentColor = PluviaTheme.dialogTextColor,
     )
 }
 
 private fun TriggerEditMode.uiLabel(): String = when (this) {
     TriggerEditMode.AXIS -> "Analog axis (trigger)"
-    TriggerEditMode.STAGED -> "Soft / full pull (staged)"
+    TriggerEditMode.STAGED -> "Soft / deep pull (staged)"
 }
 
 private fun GyroEditMode.uiLabel(): String = when (this) {
@@ -775,14 +809,14 @@ private fun BindingPickerDialog(
         )
     }
 
-    AlertDialog(
+    ThemedAlertDialog(
         modifier = Modifier.fillMaxWidth(0.95f),
         properties = DialogProperties(usePlatformDefaultWidth = false),
         onDismissRequest = doApply,  // scrim tap / system back also commits (auto-save)
-        containerColor = MaterialTheme.colorScheme.surface,
+        containerColor = PluviaTheme.menuColor(MaterialTheme.colorScheme.surface),
         tonalElevation = 0.dp,
         shape = MaterialTheme.shapes.large,
-        title = { Text(title) },
+        title = { ScBackTitle(title, onBack = doApply, style = MaterialTheme.typography.headlineSmall) },
         text = {
             // Bumpers flip command-picker tabs; B commits the staged binding (auto-save). All the d-pad/A/B/focus/
             // scrollbar wiring is the shared ScNavDialogColumn.
@@ -929,6 +963,8 @@ private fun BindingPickerDialog(
             }
         },
         confirmButton = {},
+        titleContentColor = PluviaTheme.dialogTitleColor,
+        textContentColor = PluviaTheme.dialogTextColor,
     )
 }
 
@@ -1132,15 +1168,17 @@ private fun <T> LabeledDropdown(
         } else {
             row()
         }
-        DropdownMenu(
+        ThemedDropdownMenu(
             expanded = expanded,
             onDismissRequest = { expanded = false },
-            modifier = Modifier.heightIn(max = 360.dp).background(MaterialTheme.colorScheme.surface),
+            modifier = Modifier.heightIn(max = 360.dp).background(PluviaTheme.menuColor(MaterialTheme.colorScheme.surface)),
+            containerColor = PluviaTheme.menuContainerColor,
         ) {
             options.forEach { (value, lbl) ->
-                DropdownMenuItem(
+                ThemedDropdownMenuItem(
                     text = { Text(lbl, fontWeight = if (value == selected) FontWeight.Bold else FontWeight.Normal) },
                     onClick = { onSelected(value); expanded = false },
+                    colors = PluviaTheme.menuItemColors(),
                 )
             }
         }
@@ -1185,7 +1223,12 @@ private fun comboKeyLabel(name: String): String = when (name) {
     XKeycode.KEY_CTRL_L.name, XKeycode.KEY_CTRL_R.name -> "Ctrl"
     XKeycode.KEY_SHIFT_L.name, XKeycode.KEY_SHIFT_R.name -> "Shift"
     XKeycode.KEY_ALT_L.name, XKeycode.KEY_ALT_R.name -> "Alt"
-    else -> runCatching { keyLabel(XKeycode.valueOf(name)) }.getOrDefault(name.removePrefix("KEY_"))
+    XKeycode.KEY_NUM_LOCK.name -> "Num Lock"
+    // The numpad grid's chips say plain "2" (they sit under a Numpad tab), but a summary has no tab, so say "Num 2"
+    // or it reads the same as the number row's 2. Matches the overlay's "Num N".
+    else -> runCatching { XKeycode.valueOf(name) }.getOrNull()?.let { k ->
+        if (k.name.startsWith("KEY_KP_")) "Num ${keyLabel(k)}" else keyLabel(k)
+    } ?: name.removePrefix("KEY_")
 }
 
 private fun summarize(b: EditBinding): String {
@@ -1338,14 +1381,14 @@ private fun AnalogPickerDialog(
     // Auto-save: Back (B) / scrim commit the staged config — no Apply/Cancel row (matches the no-Save directive).
     val doApply = { if (modeKey == inherit) onApply(null, clickBind) else onApply(build(), clickBind) }
 
-    AlertDialog(
+    ThemedAlertDialog(
         modifier = Modifier.fillMaxWidth(0.95f),
         properties = DialogProperties(usePlatformDefaultWidth = false),
         onDismissRequest = doApply,
-        containerColor = MaterialTheme.colorScheme.surface,
+        containerColor = PluviaTheme.menuColor(MaterialTheme.colorScheme.surface),
         tonalElevation = 0.dp,
         shape = MaterialTheme.shapes.large,
-        title = { Text("${surface.label} behavior") },
+        title = { ScBackTitle("${surface.label} behavior", onBack = doApply, style = MaterialTheme.typography.headlineSmall) },
         text = {
             ScNavDialogColumn(nav, onBack = doApply, modifier = Modifier.heightIn(max = 520.dp), scrollable = true) {
                 LabeledDropdown("Behavior", modeOptions, modeKey, nav = nav, navLine = 0) { modeKey = it }
@@ -1431,6 +1474,8 @@ private fun AnalogPickerDialog(
             }
         },
         confirmButton = {},
+        titleContentColor = PluviaTheme.dialogTitleColor,
+        textContentColor = PluviaTheme.dialogTextColor,
     )
 
     // Nested command picker for a slot / the radial center / a d-pad direction.
@@ -1516,7 +1561,7 @@ private fun AnalogSlider(
         // Inset the content so the nav-selection ring hugs the row edge without overlapping the label/slider.
         Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) {
             Text("$label: $value$suffix" + if (nav != null) "   ◀ ▶" else "", style = MaterialTheme.typography.labelMedium)
-            Slider(value = value.toFloat(), onValueChange = { onChange(it.toInt()) }, valueRange = min.toFloat()..max.toFloat())
+            ThemedSlider(value = value.toFloat(), onValueChange = { onChange(it.toInt()) }, valueRange = min.toFloat()..max.toFloat(), colors = PluviaTheme.sliderColors())
         }
     }
     if (nav != null) {

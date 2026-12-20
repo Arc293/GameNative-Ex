@@ -5,14 +5,16 @@ use crate::store_dl::steam::depot_chunk::process_depot_chunk;
 use crate::store_dl::steam::pb::ccontentserverdirectory::CContentServerDirectoryServerInfo;
 use futures_util::stream::FuturesUnordered;
 use futures_util::StreamExt;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
-use std::path::{Component, Path};
+use std::future::Future;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::thread;
 use std::time::{Duration, Instant};
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 
 pub const DEPOT_FILE_FLAG_EXECUTABLE: u32 = 32;
 pub const DEPOT_FILE_FLAG_DIRECTORY: u32 = 64;
@@ -195,6 +197,21 @@ pub const VERIFY_YIELD_BATCH: u32 = 256;
 /// one-off timeout.
 pub const RATE_LIMIT_COOLDOWN_MS: u64 = 5_000;
 
+/// Host cooldowns for consecutive "not answering" failures (3 s, 15 s, 60 s).
+///
+/// A host that times out or refuses to connect is gone, not slow: retrying it on the item backoff
+/// ladder (which caps out at a few seconds) just steals slots. Values match the ladder WinNative
+/// measured on a mainland connection, minus its 300 s last step - see [`FetchScheduler::on_error`];
+/// they are deliberately below WinNative's 300 s top rung so a small pool cannot park itself for
+/// minutes.
+///
+/// This is LIVENESS parking, not congestion control: the adaptive window and its LEDBAT
+/// queueing-delay signal (`queue_delay.rs`, 40 ms target) still decide how much is in flight; this
+/// only removes a non-answering host from rotation. 5xx/429/404 failures keep the pre-existing item
+/// backoff, EWMA demotion and window reaction untouched.
+/// Shared with the store engines' `fetch_core.rs` scheduler so both copies use one set of numbers.
+pub const HOST_DOWN_COOLDOWNS_MS: [u64; 3] = [3_000, 15_000, 60_000];
+
 /// Sink for engine-side download diagnostics (throughput lines, fallocate fallback notice). Wired by
 /// the JNI layer to `android_log("GN_STEAM_DL", …)`; `None` in tests. Must be `Sync` — it is called
 /// from the fetch/process pools and the reporter thread.
@@ -325,6 +342,13 @@ pub fn retry_backoff_millis(attempt: u32) -> u64 {
         return 0;
     }
     (300u64 << (attempt - 1)).min(4000)
+}
+
+/// Cooldown for the Nth consecutive host-down failure (see [`HOST_DOWN_COOLDOWNS_MS`]); stops at the
+/// last rung instead of extrapolating.
+pub fn host_down_cooldown_millis(host_down_streak: u32) -> u64 {
+    let idx = (host_down_streak.saturating_sub(1) as usize).min(HOST_DOWN_COOLDOWNS_MS.len() - 1);
+    HOST_DOWN_COOLDOWNS_MS[idx]
 }
 
 pub fn chunk_attempt_server_indices(
@@ -544,9 +568,6 @@ pub fn prune_removed_files(
 ) -> PruneStats {
     let mut stats = PruneStats::default();
     let root = Path::new(target_dir);
-    // Resolved once: the containment check below compares each removed file's parent against it,
-    // because a lexical prefix check cannot see through a symlinked directory inside the install.
-    let canonical_root = std::fs::canonicalize(root).ok();
     for name in removed {
         if !path_is_safe(name) {
             stats.unsafe_paths += 1;
@@ -565,23 +586,17 @@ pub fn prune_removed_files(
             continue;
         }
         // `starts_with` is lexical: if a parent directory inside the install is a symlink pointing
-        // out of it, the unlink would follow it. Require the RESOLVED parent to stay beneath the
-        // resolved install root; when the parent cannot be resolved (already gone, unreadable) the
-        // lexical check above stands and the unlink simply fails.
-        if let (Some(canonical_root), Some(parent)) = (
-            canonical_root.as_ref(),
-            path.parent().and_then(|p| std::fs::canonicalize(p).ok()),
-        ) {
-            if !parent.starts_with(canonical_root) {
-                stats.unsafe_paths += 1;
-                if let Some(log) = log {
-                    log(&format!(
-                        "depot-prune: '{}' resolves outside the install dir — kept",
-                        path.display()
-                    ));
-                }
-                continue;
+        // out of it, the unlink would follow it. Walk the path from the root instead (no
+        // `canonicalize` — see `resolve_within` for why mount aliases make it lie on Android).
+        if resolve_within(target_dir, &path.to_string_lossy()).is_err() {
+            stats.unsafe_paths += 1;
+            if let Some(log) = log {
+                log(&format!(
+                    "depot-prune: '{}' resolves outside the install dir — kept",
+                    path.display()
+                ));
             }
+            continue;
         }
         match fs::remove_file(&path) {
             Ok(()) => {
@@ -989,12 +1004,25 @@ fn distinct_host_count(servers: &[CContentServerDirectoryServerInfo]) -> usize {
 
 /// Per-CDN-server health used to rank selection. `ewma_bps` smooths measured speed (a fast CDN can
 /// throttle mid-download, so one sample is never trusted); `cooldown_until` demotes a host that just
-/// errored.
+/// errored. One row per DISTINCT host (see [`FetchScheduler::server_host`]), so duplicate directory
+/// entries that share a host share their cooldown and ladder.
 #[derive(Clone, Debug, Default)]
 struct ServerHealth {
     ewma_bps: f64,
     samples: u32,
+    /// Consecutive failures of ANY kind — drives the item backoff (`retry_backoff_millis`) and the
+    /// `should_mark_bad` decision.
     consecutive_errors: u32,
+    /// Consecutive "the host is not answering" failures (`Timeout`/`Connect`), kept apart from
+    /// `consecutive_errors` so a 5xx burst cannot escalate the first blackhole failure to a
+    /// one-minute park. Drives the host-down ladder in [`FetchScheduler::on_error`].
+    host_down_streak: u32,
+    /// When a host-down failure last advanced the ladder. Only an attempt DISPATCHED after this
+    /// instant is fresh evidence: a request already in flight when the host cooled reports late and
+    /// must not escalate 3 s → 15 s. An ANSWERED error (5xx/429) resets the streak but deliberately
+    /// keeps this timestamp, so a queued timeout from before the answer cannot re-arm an expired
+    /// park either.
+    last_host_down_at: Option<Instant>,
     cooldown_until: Option<Instant>,
     /// Rolling (time, bytes) completion events for zombie detection: a trickling host resets the
     /// body-idle timeout forever, so liveness must be judged on THROUGHPUT, not on bytes-arrived.
@@ -1017,8 +1045,10 @@ const ZOMBIE_COOLDOWN: Duration = Duration::from_secs(30);
 /// Speed-ranked, per-host-capped server picker. Cold hosts are probed first, then selection is
 /// epsilon-greedy over the measured EWMA so a demoted-but-recovered host returns. Per-host caps key
 /// on the host STRING (one `tokio::sync::Semaphore` each) so two directory entries that share a host
-/// still share one cap.
+/// still share one cap — and likewise share ONE health row, so a failing hostname cannot be retried
+/// through a duplicate entry while it is parked.
 struct FetchScheduler {
+    /// One row per DISTINCT host (indexed through [`Self::server_host`]), not per directory entry.
     health: Vec<ServerHealth>,
     /// server index → distinct-host index.
     server_host: Vec<usize>,
@@ -1028,6 +1058,9 @@ struct FetchScheduler {
     host_sems: Vec<Arc<Semaphore>>,
     per_host_cap: usize,
     dispatch_counter: u64,
+    /// Per directory entry: the dispatch sequence number of its last pick. Entries that share a
+    /// host have equal health, so this rotates between them instead of always dialling the same one.
+    last_pick: Vec<u64>,
 }
 
 impl FetchScheduler {
@@ -1051,13 +1084,23 @@ impl FetchScheduler {
             .map(|_| Arc::new(Semaphore::new(per_host_cap.max(1))))
             .collect();
         Self {
-            health: servers.iter().map(|_| ServerHealth::default()).collect(),
+            health: host_keys.iter().map(|_| ServerHealth::default()).collect(),
             server_host,
             host_keys,
             host_sems,
             per_host_cap,
             dispatch_counter: 0,
+            last_pick: vec![0; servers.len()],
         }
+    }
+
+    /// Health row for a directory entry. Two entries that share a host share one row.
+    fn server_health(&self, server_idx: usize) -> &ServerHealth {
+        &self.health[self.server_host[server_idx]]
+    }
+
+    fn server_health_mut(&mut self, server_idx: usize) -> &mut ServerHealth {
+        &mut self.health[self.server_host[server_idx]]
     }
 
     /// Apply CDN-probe results: seed the EWMA of never-sampled hosts with their measured probe
@@ -1068,7 +1111,7 @@ impl FetchScheduler {
     /// download measurements keeps its own ranking.
     fn apply_probe_hints(&mut self, results: &[crate::store_dl::steam::cdn_probe::ProbeResult], bad: &[String]) {
         for i in 0..self.health.len() {
-            let host = &self.host_keys[self.server_host[i]];
+            let host = &self.host_keys[i];
             if bad.iter().any(|b| b == host) {
                 let h = &mut self.health[i];
                 h.ewma_bps *= 0.25;
@@ -1091,7 +1134,7 @@ impl FetchScheduler {
 
     fn eligible(&self, server_idx: usize, now: Instant) -> bool {
         self.host_sem(server_idx).available_permits() > 0
-            && self.health[server_idx]
+            && self.server_health(server_idx)
                 .cooldown_until
                 .map_or(true, |t| t <= now)
     }
@@ -1099,43 +1142,61 @@ impl FetchScheduler {
     /// Pick the server for the next request, or `None` if every host is at its cap or cooling down
     /// (the driver then waits for an in-flight request to complete).
     fn pick(&mut self, now: Instant) -> Option<usize> {
-        let eligible: Vec<usize> = (0..self.health.len())
+        // Health is per distinct host, but the returned value must be a directory entry (the URL is
+        // per entry): rank entries by their shared host's row.
+        let eligible: Vec<usize> = (0..self.server_host.len())
             .filter(|&i| self.eligible(i, now))
             .collect();
         if eligible.is_empty() {
             return None;
         }
-        // Cold start: probe an unsampled host before exploiting anything.
-        if let Some(&cold) = eligible.iter().find(|&&i| self.health[i].samples == 0) {
-            return Some(cold);
-        }
         self.dispatch_counter = self.dispatch_counter.wrapping_add(1);
-        // Epsilon-greedy exploration: revisit the least-sampled eligible host.
-        if SERVER_EXPLORE_EVERY > 0 && self.dispatch_counter % SERVER_EXPLORE_EVERY == 0 {
-            return eligible
+        let seq = self.dispatch_counter;
+        // Duplicate directory entries share one health row, so without this tie-break the ranking
+        // would always pick the lower entry index and never dial the others. Least-recently-picked
+        // wins inside a host.
+        let pick = if let Some(&cold) = eligible
+            .iter()
+            .filter(|&&i| self.server_health(i).samples == 0)
+            .min_by_key(|&&i| self.last_pick[i])
+        {
+            cold
+        } else if SERVER_EXPLORE_EVERY > 0 && seq % SERVER_EXPLORE_EVERY == 0 {
+            eligible.iter().copied().min_by(|&a, &b| {
+                self.server_health(a)
+                    .samples
+                    .cmp(&self.server_health(b).samples)
+                    .then(self.last_pick[a].cmp(&self.last_pick[b]))
+                    .then(a.cmp(&b))
+            })?
+        } else {
+            eligible
                 .iter()
                 .copied()
-                .min_by_key(|&i| self.health[i].samples);
-        }
-        // Exploit: highest EWMA, tie-break to the host with more free permits, then lower index.
-        eligible.iter().copied().max_by(|&a, &b| {
-            self.health[a]
-                .ewma_bps
-                .partial_cmp(&self.health[b].ewma_bps)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(
-                    self.host_sem(a)
-                        .available_permits()
-                        .cmp(&self.host_sem(b).available_permits()),
-                )
-                .then(b.cmp(&a))
-        })
+                .max_by(|&a, &b| {
+                    self.server_health(a)
+                        .ewma_bps
+                        .partial_cmp(&self.server_health(b).ewma_bps)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then(
+                            self.host_sem(a)
+                                .available_permits()
+                                .cmp(&self.host_sem(b).available_permits()),
+                        )
+                        // Prefer the least-recently-picked entry among equal hosts, then the lower
+                        // index as the deterministic fallback.
+                        .then(self.last_pick[b].cmp(&self.last_pick[a]))
+                        .then(b.cmp(&a))
+                })?
+        };
+        self.last_pick[pick] = seq;
+        Some(pick)
     }
 
     fn on_success(&mut self, server_idx: usize, bytes: u64, elapsed: Duration, now: Instant) {
         let secs = elapsed.as_secs_f64().max(0.001);
         let bps = bytes as f64 / secs;
-        let h = &mut self.health[server_idx];
+        let h = self.server_health_mut(server_idx);
         h.ewma_bps = if h.samples == 0 {
             bps
         } else {
@@ -1143,19 +1204,24 @@ impl FetchScheduler {
         };
         h.samples = h.samples.saturating_add(1);
         h.consecutive_errors = 0;
+        // The host answered: the streak restarts (the next fresh Timeout is 3 s again), but the
+        // last-park timestamp is KEPT: a timeout queued before this success is stale evidence and
+        // must not park the recovered host again.
+        h.host_down_streak = 0;
         h.cooldown_until = None;
         h.recent.push_back((now, bytes));
     }
 
-    /// Zombie sweep — see the `ZOMBIE_*` constants for the rule. Returns `(server_idx, held,
+    /// Zombie sweep — see the `ZOMBIE_*` constants for the rule. Returns `(host_idx, held,
     /// quiet_secs)` for each zombie so the log line carries the evidence (device runs are the
-    /// ground truth for tuning this). In-flight count is per HOST (the semaphore's missing
-    /// permits), so two entries sharing a host see the same pressure.
+    /// ground truth for tuning this); `host_idx` is a DISTINCT-host index (health/semaphore row),
+    /// so a host shared by duplicate directory entries is judged once. In-flight count is per HOST
+    /// (the semaphore's missing permits).
     fn check_zombies(&mut self, now: Instant) -> Vec<(usize, usize, u64)> {
         let mut zombies = Vec::new();
         let mut active_hosts = 0usize; // hosts currently holding permits
         for i in 0..self.health.len() {
-            let held = self.per_host_cap - self.host_sem(i).available_permits();
+            let held = self.per_host_cap - self.host_sems[i].available_permits();
             if held > 0 {
                 active_hosts += 1;
             }
@@ -1204,14 +1270,56 @@ impl FetchScheduler {
         zombies
     }
 
-    fn on_error(&mut self, server_idx: usize, now: Instant, kind: FetchFailKind) {
-        let h = &mut self.health[server_idx];
+    /// Record one failed attempt. `dispatched_at` is when THIS attempt was sent: the ladder only
+    /// advances for requests dispatched after the current park began, so a late completion from the
+    /// batch that was already in flight when the host cooled cannot escalate 3 s → 15 s → 60 s.
+    fn on_error(
+        &mut self,
+        server_idx: usize,
+        now: Instant,
+        kind: FetchFailKind,
+        dispatched_at: Instant,
+    ) {
+        let host_down = matches!(kind, FetchFailKind::Timeout | FetchFailKind::Connect);
+        let h = self.server_health_mut(server_idx);
         h.consecutive_errors = h.consecutive_errors.saturating_add(1);
+        if host_down {
+            // Only a NEW attempt moves the ladder: one dispatched after the current park began.
+            // Concurrent requests from the batch already in flight were dispatched before it, so
+            // their (possibly late) timeouts are the same failure episode. They must neither
+            // advance the ladder nor extend/re-arm a park that may already have expired.
+            let new_attempt = h
+                .last_host_down_at
+                .map_or(true, |last| dispatched_at > last);
+            if !new_attempt {
+                h.ewma_bps *= 0.5;
+                return;
+            }
+            h.host_down_streak = h.host_down_streak.saturating_add(1);
+            h.last_host_down_at = Some(now);
+        } else {
+            // The host answered (5xx/429/404/...): it is not a blackhole, so a preceding error
+            // burst must not escalate the next host-down failure. Keep `last_host_down_at`: a
+            // timeout queued before the answer must not re-arm an expired park.
+            h.host_down_streak = 0;
+        }
         let mut backoff = retry_backoff_millis(h.consecutive_errors);
+        if host_down {
+            // "This host is not answering" is not the same failure as a 5xx: the item backoff caps
+            // at a few seconds, which meant a blackholed CDN host was retried every <=4 s and kept
+            // taking slots from hosts that do work. Escalate the host cooldown instead. The ladder
+            // stops at a minute rather than WinNative's five: its pool was 4-16 assigned hosts and
+            // could rotate around a parked one, while a small pool that cooled itself for minutes
+            // would stall the whole depot.
+            backoff = backoff.max(host_down_cooldown_millis(h.host_down_streak.max(1)));
+        }
         if kind == FetchFailKind::RateLimited {
             backoff = backoff.max(RATE_LIMIT_COOLDOWN_MS);
         }
-        h.cooldown_until = Some(now + Duration::from_millis(backoff));
+        // Never shorten an existing cooldown: a later error from another in-flight request must not
+        // overwrite a host-down deadline with the shorter item backoff.
+        let until = now + Duration::from_millis(backoff);
+        h.cooldown_until = Some(h.cooldown_until.map_or(until, |t| t.max(until)));
         // Demote so ranking avoids it even after the cooldown expires, until it re-earns speed.
         h.ewma_bps *= 0.5;
     }
@@ -1644,13 +1752,216 @@ struct PendingChunk {
     not_before: Instant,
 }
 
+/// Resolve credentials for the selected server just as a primary fetch does: prefer that
+/// host's refreshed token, otherwise use the run token (which may legitimately be empty).
+fn chunk_url_with_cached_token(
+    cdn: &CdnClient,
+    server: &CContentServerDirectoryServerInfo,
+    depot_id: u32,
+    chunk_sha: &[u8],
+    auth_tokens: &Mutex<HashMap<String, String>>,
+    cdn_auth_token: &str,
+) -> Result<String, String> {
+    let cached = auth_tokens
+        .lock()
+        .expect("auth tokens poisoned")
+        .get(&server.host)
+        .cloned();
+    cdn.build_chunk_url(
+        server,
+        depot_id,
+        chunk_sha,
+        cached.as_deref().unwrap_or(cdn_auth_token),
+    )
+}
+
+/// A conservative backup request is available only after this depot has demonstrated working
+/// transfers. It never replaces the original deadline or treats a cancelled loser as a failure.
+struct BackupControl {
+    health: Mutex<Vec<(u32, Option<Instant>, Option<Instant>, f64)>>,
+    active: AtomicBool,
+    started: AtomicUsize,
+    physical: AtomicUsize,
+    window: AtomicUsize,
+    tail: AtomicBool,
+    chunks: Mutex<HashSet<(u32, u32)>>,
+    failed_hosts: Mutex<HashSet<usize>>,
+}
+
+impl BackupControl {
+    fn new(hosts: usize, window: usize) -> Self {
+        Self {
+            health: Mutex::new(vec![(0, None, None, 0.0); hosts]),
+            active: AtomicBool::new(false),
+            started: AtomicUsize::new(0),
+            physical: AtomicUsize::new(0),
+            window: AtomicUsize::new(window),
+            tail: AtomicBool::new(false),
+            chunks: Mutex::new(HashSet::new()),
+            failed_hosts: Mutex::new(HashSet::new()),
+        }
+    }
+
+    fn update(&self, sched: &FetchScheduler, window: usize, tail: bool) {
+        self.window.store(window, Ordering::Relaxed);
+        self.tail.store(tail, Ordering::Relaxed);
+        let mut health = self.health.lock().expect("backup health poisoned");
+        for (snapshot, host) in health.iter_mut().zip(&sched.health) {
+            *snapshot = (
+                host.samples,
+                host.recent.iter().rev().nth(1).map(|(at, _)| *at),
+                host.cooldown_until,
+                host.ewma_bps,
+            );
+        }
+    }
+
+    /// Allow one small rescue above a full normal window, still bounded by the single-backup
+    /// gate, per-host permits and explicit byte headroom within the hard memory cap.
+    fn acquire<'a>(
+        &'a self,
+        original_host: usize,
+        server_host: &[usize],
+        host_sems: &[Arc<Semaphore>],
+        reserved: &'a AtomicU64,
+        budget: u64,
+        reserve: u64,
+        released: &'a Notify,
+    ) -> Option<(usize, RequestLease<'a>)> {
+        if reserve == 0
+            || reserve > NOMINAL_CHUNK_RESERVE_BYTES
+            || self.started.load(Ordering::Relaxed) >= 8
+            || self.physical.load(Ordering::Relaxed) > self.window.load(Ordering::Relaxed)
+            || self.active.load(Ordering::Relaxed)
+        {
+            return None;
+        }
+        let now = Instant::now();
+        let health = self.health.lock().expect("backup health poisoned");
+        let failed = self.failed_hosts.lock().expect("backup failures poisoned");
+        let chosen = server_host
+            .iter()
+            .enumerate()
+            .filter(|(_, host)| {
+                let (samples, second_recent, cooling, _) = health[**host];
+                **host != original_host
+                    && !failed.contains(host)
+                    && samples >= 2
+                    && second_recent
+                        .is_some_and(|at| now.duration_since(at) < Duration::from_secs(15))
+                    && cooling.is_none_or(|until| until <= now)
+                    && host_sems[**host].available_permits() > 0
+            })
+            .max_by(|(_, a), (_, b)| health[**a].3.total_cmp(&health[**b].3))
+            .map(|(idx, host)| (idx, *host));
+        drop(failed);
+        drop(health);
+        let (server_idx, host) = chosen?;
+        let permit = host_sems[host].clone().try_acquire_owned().ok()?;
+        let limit = budget
+            .saturating_add(NOMINAL_CHUNK_RESERVE_BYTES)
+            .min(FETCH_INFLIGHT_BUDGET_HARD_CAP_BYTES);
+        let mut value = reserved.load(Ordering::Relaxed);
+        loop {
+            let total = value.checked_add(reserve).filter(|total| *total <= limit)?;
+            match reserved.compare_exchange_weak(value, total, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => break,
+                Err(actual) => value = actual,
+            }
+        }
+        self.active.store(true, Ordering::Relaxed);
+        self.started.fetch_add(1, Ordering::Relaxed);
+        self.physical.fetch_add(1, Ordering::Relaxed);
+        Some((
+            server_idx,
+            RequestLease {
+                control: self,
+                budget_released: released,
+                reserved,
+                backup_bytes: reserve,
+                _permit: permit,
+            },
+        ))
+    }
+}
+
+/// Return one complete successful chunk. A failed backup cannot discard the original attempt.
+async fn first_successful_fetch<P, B>(
+    primary: P,
+    backup: B,
+    backup_started: &AtomicBool,
+) -> FetchDone
+where
+    P: Future<Output = FetchDone>,
+    B: Future<Output = FetchDone>,
+{
+    let mut primary = std::pin::pin!(primary);
+    let mut backup = std::pin::pin!(backup);
+    let mut primary_error = None;
+    let mut backup_failed = false;
+    futures_util::future::poll_fn(|cx| {
+        if primary_error.is_none() {
+            if let Poll::Ready(done) = primary.as_mut().poll(cx) {
+                if done.res.is_ok() || backup_failed || !backup_started.load(Ordering::Relaxed) {
+                    return Poll::Ready(done);
+                }
+                primary_error = Some(done);
+            }
+        }
+        if !backup_failed {
+            if let Poll::Ready(done) = backup.as_mut().poll(cx) {
+                if done.res.is_ok() {
+                    return Poll::Ready(done);
+                }
+                backup_failed = true;
+            }
+        }
+        if backup_failed {
+            if let Some(done) = primary_error.take() {
+                return Poll::Ready(done);
+            }
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+/// Tracks a physical request separately from logical chunk jobs. A backup carries a second byte
+/// reservation until one request wins; dropping it releases that reservation and its host permit.
+struct RequestLease<'a> {
+    control: &'a BackupControl,
+    budget_released: &'a Notify,
+    reserved: &'a AtomicU64,
+    backup_bytes: u64,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl Drop for RequestLease<'_> {
+    fn drop(&mut self) {
+        self.control.physical.fetch_sub(1, Ordering::Relaxed);
+        if self.backup_bytes > 0 {
+            self.reserved
+                .fetch_sub(self.backup_bytes, Ordering::Relaxed);
+            self.control.active.store(false, Ordering::Relaxed);
+        }
+        self.budget_released.notify_one();
+    }
+}
+
 /// The result the driver awaits for each dispatched fetch.
 struct FetchDone {
     job: ChunkWriteJob,
     attempts: u32,
     reserve: u64,
     server_idx: usize,
+    /// When this attempt was dispatched. The host-down ladder only advances for attempts that were
+    /// sent after the previous park began; a late completion from the batch already in flight when
+    /// the host cooled is not new evidence.
+    started: Instant,
     elapsed: Duration,
+    headers_elapsed: Option<Duration>,
+    request_elapsed: Duration,
     res: Result<Vec<u8>, AsyncFetchError>,
 }
 
@@ -1714,6 +2025,14 @@ struct FileSlot {
     trusted: AtomicBool,
     /// Every chunk of this file is a trusted chunk already within its pre-existing length.
     chunks_all_trusted: bool,
+    /// A directory occupies this regular file's path: it has to go before the file can be written.
+    /// Recorded here (the `stat` is already done) and removed later, once the free-space preflight
+    /// has passed — a failed preflight must leave the old tree intact.
+    blocking_dir: bool,
+    /// The path is the regular file of this manifest's size, so "unchanged" can be believed. A
+    /// deleted file, a directory in its place or a different length is not that file: those keep
+    /// their chunk jobs and are revalidated (see `mark_trusted`).
+    shape_ok: bool,
 }
 
 /// Per-depot open-file table. Handles are opened lazily on first touch and closed as soon as the
@@ -1726,6 +2045,11 @@ struct DepotFiles {
     /// Sum of already-present bytes on disk (clamped to each file's size) — for the free-space guard.
     already_present_bytes: u64,
     trusted_chunks: std::collections::HashSet<(u32, u32)>,
+    /// Install root, so a file's parent directory is proven to be inside it before the first open.
+    base: String,
+    /// Parent directories already proven to be inside the install root. Thousands of files share a
+    /// few dozen directories, so the walk happens once per directory, not once per file.
+    checked_parents: Mutex<std::collections::HashSet<String>>,
 }
 
 /// Normalize manifest file paths to case-insensitive (Windows / Android-storage) semantics:
@@ -1779,10 +2103,24 @@ impl DepotFiles {
                     join_target_path(target_dir, &rel)
                 }
             };
-            let preexisting = if is_regular {
-                fs::metadata(&path).map(|m| m.len()).unwrap_or(0)
+            // One stat decides three things: how much is already on disk (free-space accounting),
+            // whether a directory stands where this file must go (it has to be cleared before the
+            // write, or the open fails with EISDIR — a cross-depot name clash or a stale layout),
+            // and whether the bytes can be believed when the update delta calls this file unchanged
+            // (a missing file, a directory in its place or a different length cannot).
+            let (preexisting, blocking_dir, shape_ok) = if is_regular {
+                // A link to a FILE is not that file: it is replaced before the write (see
+                // `open_regular_file`), so nothing behind it counts as already on disk or trusted.
+                let is_link = fs::symlink_metadata(&path)
+                    .is_ok_and(|meta| meta.file_type().is_symlink());
+                match fs::metadata(&path) {
+                    Ok(meta) if meta.is_dir() => (0, true, false),
+                    Ok(_) if is_link => (0, false, false),
+                    Ok(meta) => (meta.len(), false, meta.is_file() && meta.len() == file.size),
+                    Err(_) => (0, false, false),
+                }
             } else {
-                0
+                (0, false, false)
             };
             if is_regular {
                 already_present += preexisting.min(file.size);
@@ -1805,10 +2143,14 @@ impl DepotFiles {
                 path,
                 mode,
                 is_regular,
+                blocking_dir,
+                shape_ok,
             });
         }
         Self {
             slots,
+            base: target_dir.to_string(),
+            checked_parents: Mutex::new(std::collections::HashSet::new()),
             already_present_bytes: already_present,
             trusted_chunks: std::collections::HashSet::new(),
         }
@@ -1838,11 +2180,78 @@ impl DepotFiles {
     fn mark_trusted(&self, trusted: &[u32]) {
         for &idx in trusted {
             if let Some(slot) = self.slots.get(idx as usize) {
+                // "Unchanged according to the manifests" is not enough: the bytes have to still be
+                // the regular file of the manifest's size on disk. A deleted path, a directory in
+                // its place or a truncated file keeps its chunk jobs and is revalidated — otherwise
+                // the run would skip its jobs and finalize would skip the file, leaving it missing.
+                if !slot.shape_ok {
+                    continue;
+                }
                 slot.trusted.store(true, Ordering::Relaxed);
                 // Nothing will decrement this: the file is not part of this run's job list.
                 slot.remaining.store(0, Ordering::Relaxed);
             }
         }
+    }
+
+    /// Indices of the files this run may leave alone (the trusted set as actually applied).
+    fn trusted_indices(&self) -> Vec<u32> {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| slot.trusted.load(Ordering::Relaxed))
+            .map(|(idx, _)| idx as u32)
+            .collect()
+    }
+
+    /// `make_parent_dirs` for the file path, with the containment answer cached per directory.
+    fn create_parent_dirs(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let key = parent.to_string_lossy().to_string();
+                if !self
+                    .checked_parents
+                    .lock()
+                    .expect("checked parent set poisoned")
+                    .contains(&key)
+                {
+                    // The FILE path: the check covers its ancestors, and a file directly in the
+                    // install root then checks the root against itself (a no-op).
+                    ensure_ancestor_within(&self.base, &path.to_string_lossy())?;
+                    self.checked_parents
+                        .lock()
+                        .expect("checked parent set poisoned")
+                        .insert(key);
+                }
+            }
+        }
+        make_parent_dirs(path, &self.base)
+    }
+
+    /// Removes directories standing where this run must write a regular file. Deliberately separate
+    /// from [`Self::prepare`]: the free-space preflight runs in between, and a failed preflight has
+    /// to leave the old tree in place rather than trade it for a file that never gets written.
+    fn clear_blocking_dirs(&self, target_dir: &str) -> Result<(), String> {
+        for slot in &self.slots {
+            if !slot.blocking_dir {
+                continue;
+            }
+            ensure_ancestor_within(target_dir, &slot.path)?;
+            // A symlink to a directory is not a directory: unlink the link, do not recurse through
+            // it (the file opened through it would have failed with EISDIR, so it still has to go).
+            let is_link = fs::symlink_metadata(&slot.path)
+                .map(|meta| meta.file_type().is_symlink())
+                .unwrap_or(false);
+            let removed = if is_link {
+                fs::remove_file(&slot.path)
+            } else {
+                fs::remove_dir_all(&slot.path)
+            };
+            removed.map_err(|err| {
+                format!("write_depot: replace directory '{}': {err}", slot.path)
+            })?;
+        }
+        Ok(())
     }
 
     fn mark_trusted_chunks(&mut self, manifest: &ContentManifest, pairs: &[(u32, u32)]) {
@@ -1896,13 +2305,8 @@ impl DepotFiles {
             .ok_or_else(|| "write_depot: bad file index".to_string())?;
         let mut st = slot.state.lock().expect("slot state poisoned");
         if !st.opened {
-            make_parent_dirs(Path::new(&slot.path))?;
-            let file = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .read(true)
-                .truncate(false)
-                .open(&slot.path)
+            self.create_parent_dirs(Path::new(&slot.path))?;
+            let file = open_regular_file(&slot.path, true)
                 .map_err(|err| format!("write_depot: open '{}': {err}", slot.path))?;
             set_file_mode(Path::new(&slot.path), slot.mode)?;
             st.handle = Some(Arc::new(file));
@@ -1956,12 +2360,8 @@ impl DepotFiles {
                     .map_err(|err| format!("write_depot: final sync '{}': {err}", slot.path))?;
             } else if !st.opened {
                 // 0-chunk regular file (never touched by a worker): ensure it exists at exact size.
-                make_parent_dirs(Path::new(&slot.path))?;
-                let file = OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .truncate(false)
-                    .open(&slot.path)
+                self.create_parent_dirs(Path::new(&slot.path))?;
+                let file = open_regular_file(&slot.path, false)
                     .map_err(|err| format!("write_depot: final open '{}': {err}", slot.path))?;
                 file.set_len(slot.size).map_err(|err| {
                     format!("write_depot: final truncate '{}': {err}", slot.path)
@@ -2048,6 +2448,7 @@ fn drain_contiguous(
     files: &DepotFiles,
     cursors: &[AtomicU64],
     in_flight: &AtomicU64,
+    budget_released: &Notify,
     bytes_written: &AtomicU64,
     total_bytes: u64,
     progress: Option<&(dyn Fn(u64, u64, bool) + Sync)>,
@@ -2116,8 +2517,10 @@ fn drain_contiguous(
         }
         writer.cursor += batch_bytes;
         cursors[file_idx].store(writer.cursor, Ordering::Relaxed);
-        // Free the budget on COPY-COMPLETE (actual raw bytes).
+        // Wake the fetch driver as soon as copy-complete frees budget. File finalization below
+        // may fsync, and an unrelated slow network request must not delay the next dispatch.
         in_flight.fetch_sub(raw_total, Ordering::Relaxed);
+        budget_released.notify_one();
         for _ in 0..batch_len {
             files.complete_chunk(file_idx, handle)?;
         }
@@ -2260,18 +2663,6 @@ pub fn write_depot_sequential(
         Err(error) => return error,
     };
 
-    // Update delta: drop the jobs of files the previous manifest proves unchanged, so this run
-    // never re-hashes or re-downloads them (Steam's own update behaviour).
-    if let Some(trusted) = options.trusted_files {
-        if !trusted.is_empty() {
-            // A set, not a linear scan: a big depot has ~10^5 chunk jobs and can have as many
-            // trusted files, and this filter runs before a single byte moves.
-            let trusted: std::collections::HashSet<u32> = trusted.iter().copied().collect();
-            plan.chunk_jobs.retain(|job| !trusted.contains(&job.file_idx));
-            plan.worker_count = clamp_worker_count(options.max_workers, plan.chunk_jobs.len());
-        }
-    }
-
     let mut files = DepotFiles::prepare(manifest, &plan, target_dir);
     if let Some(trusted_chunks) = options.trusted_chunks {
         if !trusted_chunks.is_empty() {
@@ -2280,6 +2671,20 @@ pub fn write_depot_sequential(
     }
     if let Some(trusted) = options.trusted_files {
         files.mark_trusted(trusted);
+    }
+    // Update delta: drop the jobs of files the previous manifest proves unchanged, so this run never
+    // re-hashes or re-downloads them (Steam's own update behaviour). Applied AFTER `prepare`, and by
+    // the set it actually trusted: a file the delta called unchanged but whose shape on disk is not
+    // that file (deleted, a directory in its place, a different length) must keep its jobs.
+    if options.trusted_files.is_some() {
+        // A set, not a linear scan: a big depot has ~10^5 chunk jobs and can have as many trusted
+        // files, and this filter runs before a single byte moves.
+        let trusted: std::collections::HashSet<u32> =
+            files.trusted_indices().into_iter().collect();
+        if !trusted.is_empty() {
+            plan.chunk_jobs.retain(|job| !trusted.contains(&job.file_idx));
+            plan.worker_count = clamp_worker_count(options.max_workers, plan.chunk_jobs.len());
+        }
     }
 
     // Free-space guard using the EXACT manifest sizes (ground truth), minus what is already on disk.
@@ -2310,7 +2715,13 @@ pub fn write_depot_sequential(
         }
     }
 
-    let layout = create_depot_layout(&plan);
+    // Preflight passed: now the directories standing in a file's place can go. Any failure here is
+    // the run's failure, not a silent EISDIR later.
+    if let Err(error) = files.clear_blocking_dirs(target_dir) {
+        return DepotWriteResult::fail(error);
+    }
+
+    let layout = create_depot_layout(&plan, target_dir);
     if !layout.ok() {
         return layout;
     }
@@ -2498,6 +2909,7 @@ fn write_depot_parallel(
     // would see a depot that never advances).
     let bytes_written = AtomicU64::new(files.trusted_bytes());
     let in_flight = AtomicU64::new(0);
+    let budget_released = Notify::new();
     let fetched_pending = AtomicU64::new(0);
     let reported = AtomicU64::new(0);
     let last_written = Mutex::new(0u64);
@@ -2582,6 +2994,7 @@ host_ceiling={} budget={}MiB reason=start",
         // Reference bindings so the `move` workers capture Copy references, not the owned locals.
         let bytes_written = &bytes_written;
         let in_flight = &in_flight;
+        let budget_released = &budget_released;
         let error_slot = &error_slot;
         let reporter_done = &reporter_done;
         let writers = &writers;
@@ -2777,6 +3190,7 @@ host_ceiling={} budget={}MiB reason=start",
                         files,
                         cursors,
                         in_flight,
+                        budget_released,
                         bytes_written,
                         total_bytes,
                         pool_progress,
@@ -2806,6 +3220,7 @@ host_ceiling={} budget={}MiB reason=start",
                     cursors,
                     bytes_written,
                     in_flight,
+                    budget_released,
                     error_slot,
                     cancel,
                     progress,
@@ -2873,6 +3288,36 @@ host_ceiling={} budget={}MiB reason=start",
     scope_result
 }
 
+/// Wake stalled dispatch without cancelling the requests being polled. Writers can release the
+/// byte budget while the only remaining request is slow; retry/host deadlines and cancellation
+/// also need attention without a completion. Notify stores a permit if the release races the wait.
+async fn next_fetch_or_dispatch_wakeup<F>(
+    inflight: &mut FuturesUnordered<F>,
+    budget_released: &Notify,
+    maintenance_interval: Duration,
+) -> Option<F::Output>
+where
+    F: Future,
+{
+    let has_inflight = !inflight.is_empty();
+    let mut next = std::pin::pin!(inflight.next());
+    let mut released = std::pin::pin!(budget_released.notified());
+    let mut tick = std::pin::pin!(tokio::time::sleep(maintenance_interval));
+    futures_util::future::poll_fn(|cx| {
+        // Always drive the network first, even when writes keep producing notifications.
+        if has_inflight {
+            if let Poll::Ready(done) = next.as_mut().poll(cx) {
+                return Poll::Ready(done);
+            }
+        }
+        if released.as_mut().poll(cx).is_ready() || tick.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(None);
+        }
+        Poll::Pending
+    })
+    .await
+}
+
 /// The async fetch driver — runs on one tokio current-thread runtime via `block_on`. It keeps an
 /// adaptive window of chunk requests in flight in a [`FuturesUnordered`] (NOT spawned: the futures
 /// borrow the depot state directly, and dropping the set ABORTS every in-flight request — that is the
@@ -2891,6 +3336,7 @@ async fn run_async_fetch_driver(
     cursors: &[AtomicU64],
     bytes_written: &AtomicU64,
     in_flight: &AtomicU64,
+    budget_released: &Notify,
     error_slot: &Mutex<Option<String>>,
     cancel: Option<&AtomicBool>,
     progress: Option<DepotChunkProgressCallback<'_>>,
@@ -2937,6 +3383,9 @@ async fn run_async_fetch_driver(
         .with_congestion_floor(win_max / PER_HOST_CAP)
         .with_queue_delay(queue_delay);
     let mut sched = FetchScheduler::new(servers, PER_HOST_CAP);
+    let server_host = sched.server_host.clone();
+    let host_sems = sched.host_sems.clone();
+    let backup_control = BackupControl::new(sched.health.len(), win_max);
     let mut inflight: FuturesUnordered<_> = FuturesUnordered::new();
     let mut ready: VecDeque<ChunkWriteJob> = VecDeque::new();
     let mut retry: VecDeque<PendingChunk> = VecDeque::new();
@@ -2954,6 +3403,7 @@ async fn run_async_fetch_driver(
     };
     let mut dispatch_ages: VecDeque<Instant> = VecDeque::new();
     let mut hints_generation = 0u64;
+    let mut completed_since_probe = false;
 
     loop {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed))
@@ -2971,7 +3421,9 @@ async fn run_async_fetch_driver(
                     let ranked = results
                         .iter()
                         .take(4)
-                        .map(|r| format!("{} {:.1}MB/s", r.host, r.bytes_per_sec as f64 / 1_048_576.0))
+                        .map(|r| {
+                            format!("{} {:.1}MB/s", r.host, r.bytes_per_sec as f64 / 1_048_576.0)
+                        })
                         .collect::<Vec<_>>()
                         .join(" ");
                     log(&format!(
@@ -2994,15 +3446,27 @@ async fn run_async_fetch_driver(
                 .unwrap_or(0);
         }
         let probe_now = Instant::now();
-        if window.maybe_probe(probe_now, meter.total_bytes()) {
-            if let Some(log) = log {
-                log(&window.summary_line(depot_id, inflight.len(), probe_now));
+        // A writer notification or maintenance tick is not a congestion measurement. Preserve
+        // completion-driven window decisions instead of feeding idle ticks into the controller.
+        if completed_since_probe {
+            completed_since_probe = false;
+            if window.maybe_probe(probe_now, meter.total_bytes()) {
+                if let Some(log) = log {
+                    log(&window.summary_line(depot_id, inflight.len(), probe_now));
+                }
             }
         }
 
+        backup_control.update(
+            &sched,
+            window.current,
+            next_job >= jobs.len() && ready.is_empty(),
+        );
         // ── Dispatch up to the current window ──
         let mut aborted = false;
-        while inflight.len() < window.current {
+        while inflight.len() < window.current
+            && backup_control.physical.load(Ordering::Relaxed) < window.current
+        {
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed))
                 || error_slot.lock().expect("err slot poisoned").is_some()
             {
@@ -3024,9 +3488,7 @@ async fn run_async_fetch_driver(
                         // Resume/verify: report the file whose on-disk chunks are being re-hashed.
                         last_verify_file = Some(file_idx);
                         verify_seen += 1;
-                        if let (Some(status), Some(file)) =
-                            (status, manifest.files.get(file_idx))
-                        {
+                        if let (Some(status), Some(file)) = (status, manifest.files.get(file_idx)) {
                             status(&file.filename, verify_seen, verify_total);
                         }
                     }
@@ -3062,8 +3524,10 @@ async fn run_async_fetch_driver(
                         // (finalize would then set_len over the hole and journal a corrupt
                         // depot).
                         let mut w = writers[file_idx].lock().expect("writer poisoned");
-                        w.pending
-                            .insert(chunk.offset, PendingEntry::Verified(chunk.cb_original as u64));
+                        w.pending.insert(
+                            chunk.offset,
+                            PendingEntry::Verified(chunk.cb_original as u64),
+                        );
                         if let Err(error) = drain_contiguous(
                             &mut w,
                             file_idx,
@@ -3071,6 +3535,7 @@ async fn run_async_fetch_driver(
                             files,
                             cursors,
                             in_flight,
+                            budget_released,
                             bytes_written,
                             total_bytes,
                             progress,
@@ -3193,9 +3658,26 @@ async fn run_async_fetch_driver(
             in_flight.fetch_add(reserve, Ordering::Relaxed);
             verify_since_yield = 0;
             let async_client = &async_client;
+            let control = &backup_control;
+            let server_host = &server_host;
+            let host_sems = &host_sems;
+            control.physical.fetch_add(1, Ordering::Relaxed);
+            let lease = RequestLease {
+                control,
+                budget_released,
+                reserved: in_flight,
+                backup_bytes: 0,
+                _permit: permit,
+            };
             let started = Instant::now();
             inflight.push(async move {
-                let mut res = async_client.fetch_url_async(&url, timeout).await;
+                let headers = AtomicU64::new(0);
+                let primary_finished = AtomicBool::new(false);
+                let backup_started = AtomicBool::new(false);
+                let mut request_started = Instant::now();
+                let primary = async {
+                let _lease = lease;
+                let mut res = async_client.fetch_url_async_with_timing(&url, timeout, Some(&headers), crate::store_dl::steam::cdn_client::MAX_WHOLE_BODY_BYTES).await;
                 // 401/403: the CDN rejected the request's credentials (expired/missing
                 // auth token). Request a fresh token for this host ONCE and retry inline
                 // (JavaSteam `requestCDNAuthToken` parity). The refresher is a blocking
@@ -3230,21 +3712,71 @@ async fn run_async_fetch_driver(
                             if let Ok(retry_url) =
                                 cdn.build_chunk_url(&servers[server_idx], depot_id, &chunk_sha, &token)
                             {
-                                res = async_client.fetch_url_async(&retry_url, timeout).await;
+                                request_started = Instant::now();
+                                // Disable the backup during/after authentication: it is not a
+                                // silent HTTP request, and refreshed tokens must stay host-scoped.
+                                headers.store(u64::MAX, Ordering::Relaxed);
+                                res = async_client.fetch_url_async_with_timing(&retry_url, timeout, None, crate::store_dl::steam::cdn_client::MAX_WHOLE_BODY_BYTES).await;
                             }
                         }
                     }
                 }
-                drop(permit); // RAII per-host permit release (also on future drop / cancel-abort)
+                primary_finished.store(true, Ordering::Relaxed);
+                let header_ms = headers.load(Ordering::Relaxed);
                 FetchDone {
                     job,
                     attempts: attempts + 1,
                     reserve,
                     server_idx,
+                    started,
                     elapsed: started.elapsed(),
+                    headers_elapsed: (header_ms > 0 && header_ms < u64::MAX).then(|| Duration::from_millis(header_ms)),
+                    request_elapsed: request_started.elapsed(),
                     res,
                 }
+                };
+                let backup = async {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    loop {
+                        if primary_finished.load(Ordering::Relaxed) || headers.load(Ordering::Relaxed) != 0
+                            || timeout.saturating_sub(started.elapsed()) < Duration::from_secs(1)
+                            || control.chunks.lock().expect("backup chunks poisoned").contains(&(job.file_idx, job.chunk_idx))
+                        {
+                            return FetchDone { job, attempts: attempts + 1, reserve, server_idx, started,
+                                elapsed: started.elapsed(), headers_elapsed: None, request_elapsed: started.elapsed(),
+                                res: Err(AsyncFetchError { kind: FetchFailKind::Other, message: "backup not needed".into() }) };
+                        }
+                        let file_idx = job.file_idx as usize;
+                        let chunk_offset = manifest.files[file_idx].chunks[job.chunk_idx as usize].offset;
+                        let blocks_writes = cursors[file_idx].load(Ordering::Relaxed) == chunk_offset
+                            && in_flight.load(Ordering::Relaxed) >= budget;
+                        if control.tail.load(Ordering::Relaxed) || blocks_writes {
+                            if let Some((idx, lease)) = control.acquire(server_host[server_idx], server_host, host_sems, in_flight, budget, reserve, budget_released) {
+                                    if let Ok(backup_url) = chunk_url_with_cached_token(cdn, &servers[idx], depot_id, &chunk_sha, auth_tokens, cdn_auth_token) {
+                                        if let Some(log) = log { log(&format!("fetch-backup depot={depot_id} original={} backup={} file={} chunk={} waited={}ms", servers[server_idx].host, servers[idx].host, job.file_idx, job.chunk_idx, started.elapsed().as_millis())); }
+                                        control.chunks.lock().expect("backup chunks poisoned").insert((job.file_idx, job.chunk_idx));
+                                        backup_started.store(true, Ordering::Relaxed);
+                                        let remaining = timeout.saturating_sub(started.elapsed());
+                                        let at = Instant::now();
+                                        let backup_headers = AtomicU64::new(0);
+                                        let res = async_client.fetch_url_async_with_timing(&backup_url, remaining, Some(&backup_headers), reserve).await;
+                                        if res.is_err() {
+                                            control.failed_hosts.lock().expect("backup failures poisoned").insert(server_host[idx]);
+                                        }
+                                        let header_ms = backup_headers.load(Ordering::Relaxed);
+                                        drop(lease);
+                                        return FetchDone { job, attempts: attempts + 1, reserve, server_idx: idx, started: at,
+                                            elapsed: at.elapsed(), headers_elapsed: (header_ms > 0).then(|| Duration::from_millis(header_ms)), request_elapsed: at.elapsed(), res };
+                                    }
+                                drop(lease);
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                };
+                first_successful_fetch(primary, backup, &backup_started).await
             });
+
             dispatch_ages.push_back(started);
         }
         if aborted {
@@ -3260,12 +3792,39 @@ async fn run_async_fetch_driver(
             continue;
         }
 
-        // ── Await one completion (drives ALL in-flight requests cooperatively). ──
-        let Some(done) = inflight.next().await else {
+        // Writers can make room, or retry/host deadlines can expire, while every remaining
+        // request is still pending. Revisit dispatch without dropping those in-flight futures.
+        let Some(done) = next_fetch_or_dispatch_wakeup(
+            &mut inflight,
+            budget_released,
+            Duration::from_millis(250),
+        )
+        .await
+        else {
             continue;
         };
+        completed_since_probe = true;
         dispatch_ages.pop_front();
         let now = Instant::now();
+        if done.request_elapsed >= Duration::from_secs(5) || done.res.is_err() {
+            if let Some(log) = log {
+                let headers_ms = done
+                    .headers_elapsed
+                    .map(|d| d.as_millis().to_string())
+                    .unwrap_or_else(|| "pending".to_string());
+                let result = done
+                    .res
+                    .as_ref()
+                    .map(|_| "ok".to_string())
+                    .unwrap_or_else(|err| format!("{:?}", err.kind));
+                log(&format!(
+                    "fetch-sample depot={depot_id} host={} file={} chunk={} attempt={} elapsed={}ms headers={}ms request={}ms result={result}",
+                    sched.host_keys[sched.server_host[done.server_idx]], done.job.file_idx, done.job.chunk_idx,
+                    done.attempts, done.elapsed.as_millis(), headers_ms, done.request_elapsed.as_millis(),
+                ));
+            }
+        }
+
         match done.res {
             Ok(raw) => {
                 let raw_len = raw.len() as u64;
@@ -3294,14 +3853,16 @@ async fn run_async_fetch_driver(
             }
             Err(err) => {
                 in_flight.fetch_sub(done.reserve, Ordering::Relaxed);
-                sched.on_error(done.server_idx, now, err.kind);
+                sched.on_error(done.server_idx, now, err.kind, done.started);
                 // Hang signature: repeated consecutive errors on one host (the body-idle timeout
                 // makes a mid-body stall visible HERE). Mark it bad so the CDN probe re-probes a
                 // replacement before the cache TTL expires.
                 if crate::store_dl::steam::cdn_probe::should_mark_bad(
-                    sched.health[done.server_idx].consecutive_errors,
+                    sched.server_health(done.server_idx).consecutive_errors,
                 ) {
-                    let host = &servers[done.server_idx].host;
+                    // The probe cache is keyed on the scheduler's effective host (vhost|host), not
+                    // the raw `host` field; mark the same key so replacement probing is triggered.
+                    let host = &sched.host_keys[sched.server_host[done.server_idx]];
                     crate::store_dl::steam::cdn_probe::mark_bad(install_dir, host);
                 }
                 if window.record_err(now, err.kind) {
@@ -3348,7 +3909,7 @@ async fn run_async_fetch_driver(
         // Zombie sweep (every completion): catches hosts that TRICKLE — the failure mode the
         // body-idle timeout is blind to (err_rate stays 0% while a host parks its permits).
         for (z, held, quiet) in sched.check_zombies(now) {
-            let host = &servers[z].host;
+            let host = &sched.host_keys[z];
             if let Some(log) = log {
                 log(&format!(
                     "cdn-zombie depot={depot_id} host={host} held={held} quiet={quiet}s cooldown=30s"
@@ -3364,11 +3925,11 @@ async fn run_async_fetch_driver(
     drop(inflight);
 }
 
-pub fn create_depot_layout(plan: &DepotWritePlan) -> DepotWriteResult {
+pub fn create_depot_layout(plan: &DepotWritePlan, target_dir: &str) -> DepotWriteResult {
     for action in &plan.actions {
         let result = match action {
-            DepotFileAction::Directory { path } => create_directory(path),
-            DepotFileAction::Symlink { path, target } => create_symlink(path, target),
+            DepotFileAction::Directory { path } => create_directory(path, target_dir),
+            DepotFileAction::Symlink { path, target } => create_symlink(path, target, target_dir),
             // Regular files are NOT pre-created: on FUSE/sdcardfs, one create+chmod
             // roundtrip per manifest file stalls the download start for large depots and
             // makes a later delete walk thousands of entries. [`DepotFiles::acquire`]
@@ -3734,28 +4295,161 @@ fn join_target_path(target_dir: &str, rel: &str) -> String {
     }
 }
 
-fn create_directory(path: &str) -> Result<(), String> {
+fn create_directory(path: &str, target_dir: &str) -> Result<(), String> {
+    // The manifest declares a directory here. A FILE of that (case-folded) name is stale — the
+    // losing side of a name clash, or a layout that had a file there — and `create_dir_all` would
+    // fail with EEXIST. A symlink that RESOLVES to a directory is left alone: `create_dir_all`
+    // accepts it and the link may be another depot's entry, which an ordinary update must not
+    // quietly replace. Two cases are still replaced: a dangling link, which `create_dir_all` cannot
+    // get past, and a link whose target is OUTSIDE the install tree — keeping that one would let
+    // the manifest's files be written beyond the root, which every removal path already refuses.
+    // Checked before the stat and before `create_dir_all`: the entry may not exist at all, while an
+    // ancestor is a link out of the tree — `create_dir_all` would then create the directory there.
+    ensure_ancestor_within(target_dir, path)?;
+    let resolved = fs::metadata(path); // follows links
+    let is_dir = resolved.as_ref().map(|meta| meta.is_dir()).unwrap_or(false);
+    let dangling = resolved.is_err() && fs::symlink_metadata(path).is_ok();
+    let keep = is_dir && resolve_within(target_dir, path).is_ok();
+    if !keep && (resolved.is_ok() || dangling) {
+        fs::remove_file(path).map_err(|err| format!("write_depot: unlink '{path}': {err}"))?;
+    }
     fs::create_dir_all(path).map_err(|err| format!("write_depot: mkdir '{path}': {err}"))
 }
 
-fn create_symlink(path: &str, target: &str) -> Result<(), String> {
+fn create_symlink(path: &str, target: &str, target_dir: &str) -> Result<(), String> {
     let path_ref = Path::new(path);
-    make_parent_dirs(path_ref)?;
-    if fs::symlink_metadata(path_ref).is_ok() {
-        fs::remove_file(path_ref).map_err(|err| format!("write_depot: unlink '{path}': {err}"))?;
+    make_parent_dirs(path_ref, target_dir)?;
+    if let Ok(meta) = fs::symlink_metadata(path_ref) {
+        // Same rule as the other two: whatever occupies the name, the manifest's kind wins.
+        if meta.is_dir() {
+            fs::remove_dir_all(path_ref)
+                .map_err(|err| format!("write_depot: rmdir '{path}': {err}"))?;
+        } else {
+            fs::remove_file(path_ref)
+                .map_err(|err| format!("write_depot: unlink '{path}': {err}"))?;
+        }
     }
     create_platform_symlink(target, path_ref)
         .map_err(|err| format!("write_depot: symlink '{path}': {err}"))
 }
 
-fn make_parent_dirs(path: &Path) -> Result<(), String> {
+/// Collapse `.` and `..` without touching the filesystem: a link target may point through either.
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(component.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Where `path` lands once every symlink along it is followed, refusing to leave the install dir.
+///
+/// `path_is_safe` validated the manifest's relative spelling, which cannot see a link on disk, so the
+/// path is walked from the install root one component at a time: a component that is missing cannot
+/// be a link (everything below it is about to be created), and a component that IS a link is replaced
+/// by its target, read with `read_link` and normalised lexically.
+///
+/// Deliberately no `canonicalize`: on Android storage the install root and a path below it can
+/// resolve to different mount aliases for a tree that never leaves itself, and comparing the two
+/// then refuses ordinary files — a download into
+/// `…/Dave the Diver/DaveTheDiver_Data/StreamingAssets/aa/StandaloneWindows64` failed this way even
+/// though nothing on that path is a symlink.
+fn resolve_within(target_dir: &str, path: &str) -> Result<PathBuf, String> {
+    let root = Path::new(target_dir);
+    let relative = Path::new(path).strip_prefix(root).map_err(|_| {
+        format!("write_depot: refusing '{path}': it is not under the install dir '{target_dir}'")
+    })?;
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        match component {
+            Component::CurDir => continue,
+            Component::ParentDir => {
+                if !current.pop() {
+                    return Err(format!(
+                        "write_depot: refusing '{path}': it climbs out of the install dir"
+                    ));
+                }
+            }
+            Component::Normal(name) => {
+                current.push(name);
+                let Ok(meta) = fs::symlink_metadata(&current) else {
+                    continue; // not on disk yet, so nothing below it can be a link either
+                };
+                if meta.file_type().is_symlink() {
+                    let target = fs::read_link(&current)
+                        .map_err(|err| format!("write_depot: read link '{path}': {err}"))?;
+                    let joined = if target.is_absolute() {
+                        target
+                    } else {
+                        current.parent().unwrap_or(root).join(target)
+                    };
+                    current = lexical_normalize(&joined);
+                }
+            }
+            _ => {}
+        }
+        if !current.starts_with(root) {
+            return Err(format!(
+                "write_depot: refusing '{path}': '{}' resolves outside the install dir '{target_dir}'",
+                current.display()
+            ));
+        }
+    }
+    Ok(current)
+}
+
+/// A creation or a removal must not be redirected outside the install directory by a symlinked
+/// ancestor. Checking only an existing direct parent would miss `alias/newdir` when `alias` is a
+/// link out of the tree and the manifest never declares `alias` itself, so the whole path is walked.
+fn ensure_ancestor_within(target_dir: &str, path: &str) -> Result<(), String> {
+    match Path::new(path).parent() {
+        // The entry itself may be a link that has to be REPLACED (that is the caller's job); only
+        // the way to it has to stay inside the install dir.
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            resolve_within(target_dir, &parent.to_string_lossy()).map(|_| ())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn make_parent_dirs(path: &Path, target_dir: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
+            // A file whose parent directory the manifest does not declare is created through the
+            // same check: mkdir follows a link, and so would the open that follows it.
+            ensure_ancestor_within(target_dir, &path.to_string_lossy())?;
             fs::create_dir_all(parent)
                 .map_err(|err| format!("write_depot: mkdir '{}': {err}", parent.display()))?;
         }
     }
     Ok(())
+}
+
+/// Opens the regular file the manifest declares at `path`, replacing a link that stands there.
+/// Only the way TO the entry is checked against the install dir (`ensure_ancestor_within`): a link
+/// as the entry itself would make the open write through it, possibly outside the tree, and the
+/// manifest's kind wins anyway (the same rule as `create_directory` and `create_symlink`). The open
+/// does not follow a link that appears in between either.
+fn open_regular_file(path: &str, read: bool) -> std::io::Result<File> {
+    if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        fs::remove_file(path)?;
+    }
+    let mut options = OpenOptions::new();
+    options.create(true).write(true).read(read).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    options.open(path)
 }
 
 #[cfg(unix)]
@@ -3772,8 +4466,21 @@ fn create_platform_symlink(target: &str, path: &Path) -> std::io::Result<()> {
 fn set_file_mode(path: &Path, mode: u32) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     let permissions = fs::Permissions::from_mode(mode);
-    fs::set_permissions(path, permissions)
-        .map_err(|err| format!("write_depot: chmod '{}': {err}", path.display()))
+    chmod_result(path, fs::set_permissions(path, permissions))
+}
+
+/// A volume that has no per-file permissions refuses chmod with EPERM. A USB drive that Android
+/// mounts only at /mnt/media_rw/<uuid> is one: the kernel exFAT/vfat driver owns every file as root
+/// with a mount-wide fmask, so the app may write the file but not change its mode. Through a
+/// /storage view the same chmod is accepted and ignored. Such a mount is also noexec, so the mode
+/// has no effect there and the file is kept as written.
+#[cfg(unix)]
+fn chmod_result(path: &Path, result: std::io::Result<()>) -> Result<(), String> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(err) if err.raw_os_error() == Some(libc::EPERM) => Ok(()),
+        Err(err) => Err(format!("write_depot: chmod '{}': {err}", path.display())),
+    }
 }
 
 #[cfg(not(unix))]
@@ -3786,6 +4493,24 @@ mod tests {
     use super::*;
     use crate::store_dl::steam::crypto::{aes256_cbc_encrypt, aes256_ecb_encrypt_block, AES_BLOCK_BYTES};
     use std::path::PathBuf;
+
+    #[cfg(unix)]
+    #[test]
+    fn chmod_refused_by_volume_keeps_the_file() {
+        let path = Path::new("/mnt/media_rw/B004-C89B/game/bin.dll");
+        let eperm = std::io::Error::from_raw_os_error(libc::EPERM);
+        assert_eq!(chmod_result(path, Err(eperm)), Ok(()));
+        assert_eq!(chmod_result(path, Ok(())), Ok(()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn chmod_failure_other_than_eperm_still_fails() {
+        let path = Path::new("/data/game/bin.dll");
+        let eacces = std::io::Error::from_raw_os_error(libc::EACCES);
+        let err = chmod_result(path, Err(eacces)).unwrap_err();
+        assert!(err.starts_with("write_depot: chmod '/data/game/bin.dll'"), "{err}");
+    }
 
     #[test]
     fn depot_adler_uses_steam_zero_seed() {
@@ -3820,7 +4545,7 @@ mod tests {
             signature: Vec::new(),
         };
         let plan = plan_depot_write(&manifest, &[1u8; 32], 1, dir.to_str().unwrap(), 4).unwrap();
-        let result = create_depot_layout(&plan);
+        let result = create_depot_layout(&plan, dir.to_str().unwrap());
         assert!(result.ok(), "{}", result.error);
         assert!(dir.join("Game").is_dir());
         assert!(dir.join("Game/Data/Sub").is_dir(), "nested dir created under on-disk case");
@@ -4401,7 +5126,8 @@ rename, a missing hash and a new file all fall through to the normal walk"
         let dir = std::env::temp_dir().join(format!("gntrusted-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("kept.bin"), b"already the right bytes").unwrap();
+        let payload = b"already the right bytes";
+        fs::write(dir.join("kept.bin"), payload).unwrap();
         let manifest = ContentManifest {
             metadata: crate::store_dl::steam::content_manifest::Metadata {
                 filenames_encrypted: false,
@@ -4409,10 +5135,10 @@ rename, a missing hash and a new file all fall through to the normal walk"
             },
             files: vec![crate::store_dl::steam::content_manifest::FileMapping {
                 filename: "kept.bin".into(),
-                size: 24,
+                size: payload.len() as u64,
                 chunks: vec![ChunkData {
                     offset: 0,
-                    cb_original: 24,
+                    cb_original: payload.len() as u32,
                     ..Default::default()
                 }],
                 ..Default::default()
@@ -4425,13 +5151,388 @@ rename, a missing hash and a new file all fall through to the normal walk"
         files.mark_trusted(&[0]);
         // Finalize must be a no-op: the file is neither truncated nor re-created.
         files.finalize_remaining().unwrap();
-        assert_eq!(fs::read(dir.join("kept.bin")).unwrap(), b"already the right bytes");
+        assert_eq!(fs::read(dir.join("kept.bin")).unwrap(), payload);
         // The drain assertion accepts it (cursor 0 / size 24 is legitimate for a trusted file).
         let writers = vec![Mutex::new(OrderedWriter::default())];
         assert_pipeline_drained(&files, &writers).unwrap();
         // The same file, NOT trusted, is what the assertion is there to catch.
         let files2 = DepotFiles::prepare(&manifest, &plan, base);
         assert!(assert_pipeline_drained(&files2, &writers).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The winning side of a name clash has to be able to land: a directory of the file's name must
+    /// not fail the write with EISDIR, whichever depot ran first or whatever an older layout left.
+    #[test]
+    fn a_directory_in_the_way_of_a_file_is_cleared() {
+        let dir = std::env::temp_dir().join(format!("gnclashfile-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("master.dat/sub")).unwrap();
+        fs::write(dir.join("master.dat/sub/leftover.bin"), b"old").unwrap();
+        let manifest = ContentManifest {
+            metadata: crate::store_dl::steam::content_manifest::Metadata {
+                filenames_encrypted: false,
+                ..Default::default()
+            },
+            files: vec![crate::store_dl::steam::content_manifest::FileMapping {
+                filename: "master.dat".into(),
+                size: 5,
+                ..Default::default()
+            }],
+            signature: Vec::new(),
+        };
+        let base = dir.to_str().unwrap();
+        let plan = plan_depot_write(&manifest, &[1u8; 32], 4, base, 4).unwrap();
+        let files = DepotFiles::prepare(&manifest, &plan, base);
+        assert!(
+            dir.join("master.dat").is_dir(),
+            "prepare must not remove it: a failed free-space preflight has to leave the tree intact"
+        );
+        files.clear_blocking_dirs(base).unwrap();
+        files.finalize_remaining().unwrap();
+        assert!(dir.join("master.dat").is_file(), "the file must replace the directory");
+        assert_eq!(fs::metadata(dir.join("master.dat")).unwrap().len(), 5);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// "Unchanged according to the manifests" is not permission to skip a file that is no longer
+    /// that file on disk: a deleted path, a directory in its place or a different length keeps its
+    /// chunk jobs (the trusted set is applied after the shape check for exactly this reason).
+    #[test]
+    fn trust_requires_the_file_to_still_be_that_file() {
+        let dir = std::env::temp_dir().join(format!("gntrustshape-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.bin"), b"12345").unwrap();          // right length
+        fs::write(dir.join("b.bin"), b"123").unwrap();            // truncated
+        fs::create_dir_all(dir.join("c.bin/sub")).unwrap();       // a directory in its place
+        let manifest = ContentManifest {
+            metadata: crate::store_dl::steam::content_manifest::Metadata {
+                filenames_encrypted: false,
+                ..Default::default()
+            },
+            files: ["a.bin", "b.bin", "c.bin", "d.bin"]
+                .iter()
+                .map(|name| crate::store_dl::steam::content_manifest::FileMapping {
+                    filename: (*name).into(),
+                    size: 5,
+                    ..Default::default()
+                })
+                .collect(),
+            signature: Vec::new(),
+        };
+        let base = dir.to_str().unwrap();
+        let plan = plan_depot_write(&manifest, &[1u8; 32], 4, base, 4).unwrap();
+        let files = DepotFiles::prepare(&manifest, &plan, base);
+        files.mark_trusted(&[0, 1, 2, 3]);
+        assert_eq!(files.trusted_indices(), vec![0], "only the intact file may be trusted");
+        assert!(!files.is_trusted(1), "a truncated file must be revalidated");
+        assert!(!files.is_trusted(2), "a directory is not that file");
+        assert!(!files.is_trusted(3), "a missing file must be re-created");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A link standing where the manifest declares a regular file is replaced, never written
+    /// through: its target may be outside the install dir (or a file the app does not own, whose
+    /// failed chmod no longer stops the write).
+    #[test]
+    fn a_link_in_place_of_a_file_is_replaced_not_written_through() {
+        let root = std::env::temp_dir().join(format!("gnfilelink-{}", std::process::id()));
+        let outside = std::env::temp_dir().join(format!("gnfilelink-out-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("precious.bin"), b"keep me").unwrap();
+        std::os::unix::fs::symlink(outside.join("precious.bin"), root.join("a.bin")).unwrap();
+        std::os::unix::fs::symlink(outside.join("precious.bin"), root.join("b.bin")).unwrap();
+        std::os::unix::fs::symlink(outside.join("missing.bin"), root.join("c.bin")).unwrap();
+        let manifest = ContentManifest {
+            metadata: crate::store_dl::steam::content_manifest::Metadata {
+                filenames_encrypted: false,
+                ..Default::default()
+            },
+            files: ["a.bin", "b.bin", "c.bin"]
+                .iter()
+                .map(|name| crate::store_dl::steam::content_manifest::FileMapping {
+                    filename: (*name).into(),
+                    size: 5,
+                    ..Default::default()
+                })
+                .collect(),
+            signature: Vec::new(),
+        };
+        let base = root.to_str().unwrap();
+        let plan = plan_depot_write(&manifest, &[1u8; 32], 4, base, 4).unwrap();
+        let files = DepotFiles::prepare(&manifest, &plan, base);
+        assert!(!files.needs_verify(0), "the bytes behind a link are not this file's");
+        files.mark_trusted(&[0, 1, 2]);
+        assert!(files.trusted_indices().is_empty(), "a link is not the file it stands for");
+        files.acquire(0).unwrap(); // a worker's first touch
+        files.finalize_remaining().unwrap(); // the 0-chunk path for b.bin and c.bin
+        for name in ["a.bin", "b.bin", "c.bin"] {
+            let meta = fs::symlink_metadata(root.join(name)).unwrap();
+            assert!(meta.is_file(), "{name} must be a regular file now");
+            assert_eq!(meta.len(), 5);
+        }
+        assert_eq!(fs::read(outside.join("precious.bin")).unwrap(), b"keep me");
+        assert!(!outside.join("missing.bin").exists(), "a dangling link must not create its target");
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    /// A recursive removal must not be redirected outside the install directory by a symlinked
+    /// ancestor: the manifest path is safe, the link on disk is not.
+    #[test]
+    fn a_symlinked_ancestor_cannot_redirect_a_removal_outside_the_install_dir() {
+        let root = std::env::temp_dir().join(format!("gncontain-{}", std::process::id()));
+        let outside = std::env::temp_dir().join(format!("gncontain-out-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(outside.join("master.dat")).unwrap();
+        fs::write(outside.join("master.dat/precious.bin"), b"keep me").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("linked")).unwrap();
+        let manifest = ContentManifest {
+            metadata: crate::store_dl::steam::content_manifest::Metadata {
+                filenames_encrypted: false,
+                ..Default::default()
+            },
+            files: vec![crate::store_dl::steam::content_manifest::FileMapping {
+                filename: "linked/master.dat".into(),
+                size: 5,
+                ..Default::default()
+            }],
+            signature: Vec::new(),
+        };
+        let base = root.to_str().unwrap();
+        let plan = plan_depot_write(&manifest, &[1u8; 32], 4, base, 4).unwrap();
+        let files = DepotFiles::prepare(&manifest, &plan, base);
+        let error = files.clear_blocking_dirs(base).unwrap_err();
+        assert!(error.contains("outside the install dir"), "{error}");
+        assert!(
+            outside.join("master.dat/precious.bin").is_file(),
+            "the external tree must survive"
+        );
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    /// A deep, link-free path is inside the install dir by construction — the check has to say so
+    /// without resolving anything, because on Android storage `realpath` of the root and of a path
+    /// below it can come back as different mount aliases (this refused every Dave the Diver file).
+    #[test]
+    fn a_deep_path_with_no_links_is_inside_the_install_dir() {
+        let dir = std::env::temp_dir().join(format!("gndeep-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let manifest = ContentManifest {
+            metadata: crate::store_dl::steam::content_manifest::Metadata {
+                filenames_encrypted: false,
+                ..Default::default()
+            },
+            files: vec![
+                crate::store_dl::steam::content_manifest::FileMapping {
+                    filename: "DaveTheDiver_Data/StreamingAssets/aa/StandaloneWindows64".into(),
+                    flags: DEPOT_FILE_FLAG_DIRECTORY,
+                    ..Default::default()
+                },
+                crate::store_dl::steam::content_manifest::FileMapping {
+                    filename: "DaveTheDiver_Data/StreamingAssets/aa/StandaloneWindows64/x.bundle"
+                        .into(),
+                    size: 4,
+                    ..Default::default()
+                },
+            ],
+            signature: Vec::new(),
+        };
+        let base = dir.to_str().unwrap();
+        let plan = plan_depot_write(&manifest, &[1u8; 32], 4, base, 4).unwrap();
+        let result = create_depot_layout(&plan, base);
+        assert!(result.error.is_empty(), "{}", result.error);
+        assert!(
+            dir.join("DaveTheDiver_Data/StreamingAssets/aa/StandaloneWindows64").is_dir(),
+            "the deep directory is created inside the install dir"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A directory entry that does not exist yet can still escape: the manifest need never declare
+    /// `alias`, so the only thing between `alias/newdir` and the disk is the link itself.
+    #[test]
+    fn a_new_directory_under_an_escaping_ancestor_is_refused() {
+        let root = std::env::temp_dir().join(format!("gnalias-{}", std::process::id()));
+        let outside = std::env::temp_dir().join(format!("gnaliasout-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("alias")).unwrap();
+        let manifest = ContentManifest {
+            metadata: crate::store_dl::steam::content_manifest::Metadata {
+                filenames_encrypted: false,
+                ..Default::default()
+            },
+            files: vec![crate::store_dl::steam::content_manifest::FileMapping {
+                filename: "alias/newdir".into(),
+                flags: DEPOT_FILE_FLAG_DIRECTORY,
+                ..Default::default()
+            }],
+            signature: Vec::new(),
+        };
+        let base = root.to_str().unwrap();
+        let plan = plan_depot_write(&manifest, &[1u8; 32], 4, base, 4).unwrap();
+        let result = create_depot_layout(&plan, base);
+        assert!(result.error.contains("outside the install dir"), "{}", result.error);
+        assert!(
+            !outside.join("newdir").exists(),
+            "nothing may be created through the link"
+        );
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    /// A symlink that resolves to a directory is another depot's entry (or the user's): an ordinary
+    /// update must keep it — but only while it stays inside the install tree (see
+    /// `a_directory_link_that_escapes_the_install_dir_is_replaced`). A file or a dangling link in a
+    /// directory's place is replaced.
+    #[test]
+    fn a_symlink_to_a_directory_is_left_alone() {
+        let dir = std::env::temp_dir().join(format!("gnsymlink-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("real")).unwrap();
+        std::os::unix::fs::symlink("real", dir.join("sound")).unwrap();
+        // A link whose target does not exist: the only way to reach the dangling branch below.
+        std::os::unix::fs::symlink("nowhere", dir.join("dangling")).unwrap();
+        let manifest = ContentManifest {
+            metadata: crate::store_dl::steam::content_manifest::Metadata {
+                filenames_encrypted: false,
+                ..Default::default()
+            },
+            files: vec![
+                crate::store_dl::steam::content_manifest::FileMapping {
+                    filename: "sound".into(),
+                    flags: DEPOT_FILE_FLAG_DIRECTORY,
+                    ..Default::default()
+                },
+                crate::store_dl::steam::content_manifest::FileMapping {
+                    filename: "dangling".into(),
+                    flags: DEPOT_FILE_FLAG_DIRECTORY,
+                    ..Default::default()
+                },
+            ],
+            signature: Vec::new(),
+        };
+        let base = dir.to_str().unwrap();
+        let plan = plan_depot_write(&manifest, &[1u8; 32], 4, base, 4).unwrap();
+        assert!(create_depot_layout(&plan, base).ok());
+        assert!(
+            fs::symlink_metadata(dir.join("sound"))
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false),
+            "the link must not be replaced by a real directory"
+        );
+        assert!(dir.join("dangling").is_dir(), "a dangling link is replaced by a directory");
+        assert!(
+            fs::symlink_metadata(dir.join("dangling"))
+                .map(|m| !m.file_type().is_symlink())
+                .unwrap_or(false),
+            "the dangling link must be gone, not merely shadowed"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A link to a directory may be kept only while it stays inside the install tree: following one
+    /// that points elsewhere would write the manifest's files outside the install directory.
+    #[test]
+    fn a_directory_link_that_escapes_the_install_dir_is_replaced() {
+        let root = std::env::temp_dir().join(format!("gnescape-{}", std::process::id()));
+        let outside = std::env::temp_dir().join(format!("gnoutside-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("data")).unwrap();
+        let manifest = ContentManifest {
+            metadata: crate::store_dl::steam::content_manifest::Metadata {
+                filenames_encrypted: false,
+                ..Default::default()
+            },
+            files: vec![crate::store_dl::steam::content_manifest::FileMapping {
+                filename: "data".into(),
+                flags: DEPOT_FILE_FLAG_DIRECTORY,
+                ..Default::default()
+            }],
+            signature: Vec::new(),
+        };
+        let base = root.to_str().unwrap();
+        let plan = plan_depot_write(&manifest, &[1u8; 32], 4, base, 4).unwrap();
+        assert!(create_depot_layout(&plan, base).ok());
+        assert!(
+            fs::symlink_metadata(root.join("data"))
+                .map(|m| !m.file_type().is_symlink())
+                .unwrap_or(false),
+            "the escaping link must be replaced by a real directory"
+        );
+        assert!(!outside.join("data").exists());
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    /// A directory standing where a symlink entry goes is replaced by the link.
+    #[test]
+    fn a_directory_in_the_way_of_a_symlink_is_cleared() {
+        let dir = std::env::temp_dir().join(format!("gnsymlinkdir-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("link/inside")).unwrap();
+        fs::create_dir_all(dir.join("target")).unwrap();
+        let manifest = ContentManifest {
+            metadata: crate::store_dl::steam::content_manifest::Metadata {
+                filenames_encrypted: false,
+                ..Default::default()
+            },
+            files: vec![crate::store_dl::steam::content_manifest::FileMapping {
+                filename: "link".into(),
+                linktarget: "target".into(),
+                ..Default::default()
+            }],
+            signature: Vec::new(),
+        };
+        let base = dir.to_str().unwrap();
+        let plan = plan_depot_write(&manifest, &[1u8; 32], 4, base, 4).unwrap();
+        assert!(create_depot_layout(&plan, base).ok());
+        assert!(
+            fs::symlink_metadata(dir.join("link"))
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false),
+            "the manifest's symlink replaces the directory"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The other direction: the manifest now declares a directory where a stale file sits.
+    #[test]
+    fn a_file_in_the_way_of_a_directory_is_cleared() {
+        let dir = std::env::temp_dir().join(format!("gnclashdir-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("sound"), b"stale file").unwrap();
+        let manifest = ContentManifest {
+            metadata: crate::store_dl::steam::content_manifest::Metadata {
+                filenames_encrypted: false,
+                ..Default::default()
+            },
+            files: vec![crate::store_dl::steam::content_manifest::FileMapping {
+                filename: "sound".into(),
+                flags: DEPOT_FILE_FLAG_DIRECTORY,
+                ..Default::default()
+            }],
+            signature: Vec::new(),
+        };
+        let base = dir.to_str().unwrap();
+        let plan = plan_depot_write(&manifest, &[1u8; 32], 4, base, 4).unwrap();
+        assert!(create_depot_layout(&plan, base).ok());
+        assert!(dir.join("sound").is_dir(), "the directory must replace the file");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -4510,6 +5611,19 @@ rename, a missing hash and a new file all fall through to the normal walk"
         assert_eq!(retry_backoff_millis(5), 4000);
         assert_eq!(MAX_CHUNK_ATTEMPTS, 5);
         assert_eq!(SLOW_CHUNK_ROTATE_THRESHOLD_SECS, 8);
+    }
+
+    #[test]
+    fn host_down_ladder_matches_the_winnative_steps() {
+        assert_eq!(host_down_cooldown_millis(1), 3_000);
+        assert_eq!(host_down_cooldown_millis(2), 15_000);
+        assert_eq!(host_down_cooldown_millis(3), 60_000);
+        assert_eq!(host_down_cooldown_millis(9), 60_000, "the ladder caps at one minute");
+        assert_eq!(
+            host_down_cooldown_millis(0),
+            3_000,
+            "a sub-one streak starts at the first rung"
+        );
     }
 
     #[test]
@@ -4669,7 +5783,7 @@ rename, a missing hash and a new file all fall through to the normal walk"
             signature: Vec::new(),
         };
         let plan = plan_depot_write(&manifest, &[1u8; 32], 1, dir.to_str().unwrap(), 4).unwrap();
-        let result = create_depot_layout(&plan);
+        let result = create_depot_layout(&plan, dir.to_str().unwrap());
         assert!(result.ok(), "{}", result.error);
         let path = dir.join("bin/game.dat");
         assert!(dir.join("bin").is_dir());
@@ -4993,6 +6107,7 @@ rename, a missing hash and a new file all fall through to the normal walk"
             &files,
             &cursors,
             &in_flight,
+            &Notify::new(),
             &bytes_written,
             4,
             None,
@@ -5015,6 +6130,7 @@ rename, a missing hash and a new file all fall through to the normal walk"
             &files,
             &cursors,
             &in_flight,
+            &Notify::new(),
             &bytes_written,
             4,
             None,
@@ -5107,6 +6223,524 @@ rename, a missing hash and a new file all fall through to the normal walk"
         assert_eq!(fs::metadata(dir.join("empty.bin")).unwrap().len(), 5);
         assert!(dir.join("folder").is_dir());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn test_fetch_result(server_idx: usize, ok: bool) -> FetchDone {
+        FetchDone {
+            job: ChunkWriteJob {
+                file_idx: 0,
+                chunk_idx: 0,
+            },
+            attempts: 1,
+            reserve: 1,
+            server_idx,
+            started: Instant::now(),
+            elapsed: Duration::from_millis(1),
+            headers_elapsed: Some(Duration::from_millis(1)),
+            request_elapsed: Duration::from_millis(1),
+            res: if ok {
+                Ok(vec![7])
+            } else {
+                Err(AsyncFetchError {
+                    kind: FetchFailKind::Auth,
+                    message: "fixture".into(),
+                })
+            },
+        }
+    }
+
+    #[test]
+    fn backup_failure_keeps_the_primary_and_success_cancels_the_loser() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let completed = AtomicUsize::new(0);
+            let primary = async {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                completed.fetch_add(1, Ordering::Relaxed);
+                test_fetch_result(0, true)
+            };
+            let backup = async { test_fetch_result(1, false) };
+            let backup_started = AtomicBool::new(true);
+            let result = first_successful_fetch(primary, backup, &backup_started).await;
+            assert_eq!(result.server_idx, 0);
+            assert!(result.res.is_ok());
+            assert_eq!(completed.load(Ordering::Relaxed), 1);
+            let result = tokio::time::timeout(
+                Duration::from_secs(1),
+                first_successful_fetch(
+                    futures_util::future::pending(),
+                    async { test_fetch_result(1, true) },
+                    &backup_started,
+                ),
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.server_idx, 1);
+            assert!(result.res.is_ok());
+            let result = first_successful_fetch(
+                async { test_fetch_result(0, false) },
+                async { test_fetch_result(1, false) },
+                &backup_started,
+            )
+            .await;
+            assert_eq!(result.server_idx, 0);
+            assert!(result.res.is_err());
+            let not_started = AtomicBool::new(false);
+            let immediate = tokio::time::timeout(
+                Duration::from_millis(200),
+                first_successful_fetch(
+                    async { test_fetch_result(0, false) },
+                    futures_util::future::pending(),
+                    &not_started,
+                ),
+            )
+            .await
+            .expect("an ordinary primary failure must not wait for the backup timer");
+            assert!(immediate.res.is_err());
+        });
+    }
+
+    #[test]
+    fn backup_winner_drops_both_physical_leases_without_double_charging_the_chunk() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let control = BackupControl::new(2, 2);
+            let released = Notify::new();
+            // One logical chunk plus the explicitly reserved duplicate.
+            let reserved = AtomicU64::new(2);
+            control.physical.store(2, Ordering::Relaxed);
+            control.active.store(true, Ordering::Relaxed);
+            let primary_sem = Arc::new(Semaphore::new(1));
+            let backup_sem = Arc::new(Semaphore::new(1));
+            let primary_lease = RequestLease {
+                control: &control,
+                budget_released: &released,
+                reserved: &reserved,
+                backup_bytes: 0,
+                _permit: primary_sem.clone().try_acquire_owned().unwrap(),
+            };
+            let backup_lease = RequestLease {
+                control: &control,
+                budget_released: &released,
+                reserved: &reserved,
+                backup_bytes: 1,
+                _permit: backup_sem.clone().try_acquire_owned().unwrap(),
+            };
+            let result = first_successful_fetch(
+                async move {
+                    let _lease = primary_lease;
+                    futures_util::future::pending::<FetchDone>().await
+                },
+                async move {
+                    let _lease = backup_lease;
+                    test_fetch_result(1, true)
+                },
+                &AtomicBool::new(true),
+            )
+            .await;
+            assert!(result.res.is_ok());
+            assert_eq!(result.server_idx, 1);
+            assert_eq!(control.physical.load(Ordering::Relaxed), 0);
+            assert_eq!(primary_sem.available_permits(), 1);
+            assert_eq!(backup_sem.available_permits(), 1);
+            assert_eq!(
+                reserved.load(Ordering::Relaxed),
+                1,
+                "only the logical winner remains reserved for writing"
+            );
+            assert!(!control.active.load(Ordering::Relaxed));
+            reserved.fetch_sub(result.reserve, Ordering::Relaxed);
+            assert_eq!(reserved.load(Ordering::Relaxed), 0);
+        });
+    }
+
+    #[test]
+    fn backup_requires_recent_success_and_releases_its_extra_budget_and_permit() {
+        let servers = [
+            CContentServerDirectoryServerInfo {
+                host: "primary".into(),
+                ..Default::default()
+            },
+            CContentServerDirectoryServerInfo {
+                host: "backup".into(),
+                ..Default::default()
+            },
+        ];
+        let mut sched = FetchScheduler::new(&servers, 2);
+        let control = BackupControl::new(2, 2);
+        let reserved = AtomicU64::new(2);
+        let released = Notify::new();
+        assert!(control
+            .acquire(
+                0,
+                &sched.server_host,
+                &sched.host_sems,
+                &reserved,
+                2,
+                1,
+                &released
+            )
+            .is_none());
+        let now = Instant::now();
+        sched.on_success(1, 1024, Duration::from_millis(10), now);
+        sched.on_success(1, 1024, Duration::from_millis(10), now);
+        control.update(&sched, 2, false);
+        // An empty per-host token map is valid and must not disqualify a healthy host.
+        let (idx, lease) = control
+            .acquire(
+                0,
+                &sched.server_host,
+                &sched.host_sems,
+                &reserved,
+                2,
+                1,
+                &released,
+            )
+            .unwrap();
+        assert_eq!(idx, 1);
+        assert_eq!(reserved.load(Ordering::Relaxed), 3);
+        assert_eq!(control.physical.load(Ordering::Relaxed), 1);
+        assert_eq!(sched.host_sem(1).available_permits(), 1);
+        assert!(control
+            .acquire(
+                0,
+                &sched.server_host,
+                &sched.host_sems,
+                &reserved,
+                2,
+                1,
+                &released
+            )
+            .is_none());
+        drop(lease);
+        assert_eq!(reserved.load(Ordering::Relaxed), 2);
+        assert_eq!(control.physical.load(Ordering::Relaxed), 0);
+        assert_eq!(sched.host_sem(1).available_permits(), 2);
+        assert!(!control.active.load(Ordering::Relaxed));
+        sched.server_health_mut(1).cooldown_until = Some(now + Duration::from_secs(30));
+        control.update(&sched, 2, false);
+        assert!(control
+            .acquire(
+                0,
+                &sched.server_host,
+                &sched.host_sems,
+                &reserved,
+                2,
+                1,
+                &released
+            )
+            .is_none());
+    }
+
+    #[test]
+    fn backup_can_rescue_a_full_normal_window_without_exceeding_its_bounds() {
+        let servers = [
+            CContentServerDirectoryServerInfo {
+                host: "primary".into(),
+                ..Default::default()
+            },
+            CContentServerDirectoryServerInfo {
+                host: "backup".into(),
+                ..Default::default()
+            },
+        ];
+        let mut sched = FetchScheduler::new(&servers, 2);
+        let now = Instant::now();
+        sched.on_success(1, 1024, Duration::from_millis(10), now);
+        sched.on_success(1, 1024, Duration::from_millis(10), now);
+        let control = BackupControl::new(2, 2);
+        control.update(&sched, 2, true);
+        control.physical.store(2, Ordering::Relaxed);
+        let reserved = AtomicU64::new(2);
+        let released = Notify::new();
+        let (idx, lease) = control
+            .acquire(
+                0,
+                &sched.server_host,
+                &sched.host_sems,
+                &reserved,
+                2,
+                1,
+                &released,
+            )
+            .expect("one bounded backup can start when primary requests fill the normal window");
+        assert_eq!(idx, 1);
+        assert_eq!(control.physical.load(Ordering::Relaxed), 3);
+        assert_eq!(reserved.load(Ordering::Relaxed), 3);
+        assert!(control
+            .acquire(
+                0,
+                &sched.server_host,
+                &sched.host_sems,
+                &reserved,
+                2,
+                1,
+                &released
+            )
+            .is_none());
+        drop(lease);
+        assert_eq!(control.physical.load(Ordering::Relaxed), 2);
+        assert_eq!(reserved.load(Ordering::Relaxed), 2);
+        assert_eq!(sched.host_sem(1).available_permits(), 2);
+
+        control.physical.store(3, Ordering::Relaxed);
+        assert!(control
+            .acquire(
+                0,
+                &sched.server_host,
+                &sched.host_sems,
+                &reserved,
+                2,
+                1,
+                &released
+            )
+            .is_none());
+        control.physical.store(2, Ordering::Relaxed);
+        let held = sched.host_sem(1).clone().try_acquire_many_owned(2).unwrap();
+        assert!(control
+            .acquire(
+                0,
+                &sched.server_host,
+                &sched.host_sems,
+                &reserved,
+                2,
+                1,
+                &released
+            )
+            .is_none());
+        drop(held);
+        reserved.store(2 + NOMINAL_CHUNK_RESERVE_BYTES, Ordering::Relaxed);
+        assert!(control
+            .acquire(
+                0,
+                &sched.server_host,
+                &sched.host_sems,
+                &reserved,
+                2,
+                1,
+                &released
+            )
+            .is_none());
+        assert_eq!(control.physical.load(Ordering::Relaxed), 2);
+        assert_eq!(sched.host_sem(1).available_permits(), 2);
+    }
+
+    #[test]
+    fn backup_urls_support_static_empty_and_host_scoped_refreshed_tokens() {
+        let cdn = CdnClient::new("");
+        let server = CContentServerDirectoryServerInfo {
+            host: "backup.example".into(),
+            ..Default::default()
+        };
+        let tokens = Mutex::new(HashMap::new());
+        let expected_base = "http://backup.example:80/depot/7/chunk/01";
+        assert_eq!(
+            chunk_url_with_cached_token(&cdn, &server, 7, &[1], &tokens, "run-token=static").unwrap(),
+            format!("{expected_base}?run-token=static")
+        );
+        assert_eq!(
+            chunk_url_with_cached_token(&cdn, &server, 7, &[1], &tokens, "").unwrap(),
+            expected_base
+        );
+        // A primary host's refreshed token must never be attached to a different backup host.
+        tokens
+            .lock()
+            .unwrap()
+            .insert("primary.example".into(), "primary-secret".into());
+        assert_eq!(
+            chunk_url_with_cached_token(&cdn, &server, 7, &[1], &tokens, "run-token=static").unwrap(),
+            format!("{expected_base}?run-token=static")
+        );
+        tokens
+            .lock()
+            .unwrap()
+            .insert(server.host.clone(), "backup-token=fresh".into());
+        assert_eq!(
+            chunk_url_with_cached_token(&cdn, &server, 7, &[1], &tokens, "run-token=static").unwrap(),
+            format!("{expected_base}?backup-token=fresh")
+        );
+        tokens
+            .lock()
+            .unwrap()
+            .insert(server.host.clone(), String::new());
+        assert_eq!(
+            chunk_url_with_cached_token(&cdn, &server, 7, &[1], &tokens, "run-token=static").unwrap(),
+            expected_base
+        );
+    }
+
+    #[test]
+    fn writer_budget_release_reopens_dispatch_while_a_fetch_is_pending() {
+        let dir = temp_dir("writer_budget_wakeup");
+        fs::create_dir_all(&dir).unwrap();
+        let manifest = three_chunk_manifest();
+        let plan = plan_depot_write(&manifest, &[3u8; 32], 1, dir.to_str().unwrap(), 4).unwrap();
+        let files = DepotFiles::prepare(&manifest, &plan, dir.to_str().unwrap());
+        let handle = files.acquire(0).unwrap();
+        let cursors = [AtomicU64::new(0)];
+        // One slow fetch and one fetched chunk still awaiting its write consume the budget.
+        let reserved = AtomicU64::new(2);
+        let written = AtomicU64::new(0);
+        let released = Notify::new();
+        assert!(!budget_admits(reserved.load(Ordering::Relaxed), 1, 2));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(100));
+                let mut writer = OrderedWriter::default();
+                writer.pending.insert(
+                    0,
+                    PendingEntry::Data(PendingDecoded {
+                        raw_len: 1,
+                        data: b"abc".to_vec(),
+                    }),
+                );
+                drain_contiguous(
+                    &mut writer,
+                    0,
+                    &handle,
+                    &files,
+                    &cursors,
+                    &reserved,
+                    &released,
+                    &written,
+                    9,
+                    None,
+                )
+                .unwrap();
+            });
+            rt.block_on(async {
+                let mut inflight: FuturesUnordered<std::pin::Pin<Box<dyn Future<Output = u8>>>> =
+                    FuturesUnordered::new();
+                inflight.push(Box::pin(futures_util::future::pending()));
+                let started = Instant::now();
+                let done =
+                    next_fetch_or_dispatch_wakeup(&mut inflight, &released, Duration::from_secs(3))
+                        .await;
+                assert_eq!(
+                    done, None,
+                    "the writer must wake dispatch without a fetch completion"
+                );
+                assert!(started.elapsed() < Duration::from_secs(2));
+                assert_eq!(inflight.len(), 1, "waiting must not cancel the slow fetch");
+                assert!(budget_admits(reserved.load(Ordering::Relaxed), 1, 2));
+                // New dispatch can complete while the original slow request remains pending.
+                inflight.push(Box::pin(async { 7 }));
+                assert_eq!(
+                    next_fetch_or_dispatch_wakeup(&mut inflight, &released, Duration::from_secs(3))
+                        .await,
+                    Some(7)
+                );
+            });
+        });
+        assert_eq!(fs::read(dir.join("data.bin")).unwrap(), b"abc");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn dispatch_wakeup_preserves_early_notifications_and_checks_deadlines() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                let mut inflight = FuturesUnordered::new();
+                inflight.push(futures_util::future::pending::<u8>());
+                let released = Notify::new();
+                released.notify_one(); // A fast writer can release before the waiter is registered.
+                let started = Instant::now();
+                assert_eq!(
+                    next_fetch_or_dispatch_wakeup(&mut inflight, &released, Duration::from_secs(3))
+                        .await,
+                    None
+                );
+                assert!(started.elapsed() < Duration::from_secs(1));
+                // A host's cooldown can expire while the only network request stays silent.
+                let servers = [CContentServerDirectoryServerInfo {
+                    host: "fixture".into(),
+                    ..Default::default()
+                }];
+                let mut sched = FetchScheduler::new(&servers, 2);
+                let now = Instant::now();
+                sched.server_health_mut(0).cooldown_until = Some(now + Duration::from_millis(40));
+                assert_eq!(sched.pick(now), None);
+                while sched.pick(Instant::now()).is_none() {
+                    assert_eq!(
+                        next_fetch_or_dispatch_wakeup(
+                            &mut inflight,
+                            &released,
+                            Duration::from_millis(20)
+                        )
+                        .await,
+                        None
+                    );
+                }
+                assert_eq!(inflight.len(), 1);
+            })
+            .await
+            .expect("dispatch wakeups must remain bounded");
+        });
+    }
+
+    #[test]
+    fn dispatch_maintenance_observes_cancellation_without_a_fetch_completion() {
+        let cancel = AtomicBool::new(false);
+        let released = Notify::new();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(100));
+                cancel.store(true, Ordering::Relaxed);
+            });
+            rt.block_on(async {
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    let mut inflight = FuturesUnordered::new();
+                    inflight.push(futures_util::future::pending::<u8>());
+                    let started = Instant::now();
+                    while !cancel.load(Ordering::Relaxed) {
+                        assert_eq!(
+                            next_fetch_or_dispatch_wakeup(
+                                &mut inflight,
+                                &released,
+                                Duration::from_millis(20)
+                            )
+                            .await,
+                            None
+                        );
+                    }
+                    assert!(started.elapsed() < Duration::from_secs(2));
+                    assert_eq!(inflight.len(), 1);
+                    // No work left must not turn a maintenance wait into a busy loop.
+                    inflight.clear();
+                    let started = Instant::now();
+                    assert_eq!(
+                        next_fetch_or_dispatch_wakeup(
+                            &mut inflight,
+                            &released,
+                            Duration::from_millis(20)
+                        )
+                        .await,
+                        None
+                    );
+                    assert!(started.elapsed() >= Duration::from_millis(15));
+                })
+                .await
+                .expect("cancellation must not depend on a fetch completion");
+            });
+        });
     }
 
     #[test]
@@ -5924,10 +7558,173 @@ rename, a missing hash and a new file all fall through to the normal walk"
         // Both sampled now → exploit picks the faster host.
         assert_eq!(sched.pick(now), Some(a));
         // An error cools + demotes the fast host; it recovers once the cooldown expires.
-        sched.on_error(a, now, FetchFailKind::Timeout);
+        sched.on_error(a, now, FetchFailKind::Timeout, now);
         assert!(!sched.eligible(a, now));
         let later = now + Duration::from_secs(10);
         assert!(sched.eligible(a, later));
+    }
+
+    #[test]
+    fn fetch_scheduler_applies_the_host_down_ladder() {
+        // Steam path parity with fetch_core's scheduler: a host that stops answering escalates
+        // 3 s → 15 s → 60 s and caps there instead of retrying on the <=4 s item backoff.
+        let servers = vec![srv("down")];
+        let mut sched = FetchScheduler::new(&servers, 2);
+        let t0 = Instant::now();
+        sched.on_error(0, t0, FetchFailKind::Timeout, t0);
+        assert_eq!(
+            sched.server_health(0).cooldown_until,
+            Some(t0 + Duration::from_millis(3_000))
+        );
+        let t1 = t0 + Duration::from_millis(3_001);
+        sched.on_error(0, t1, FetchFailKind::Timeout, t1);
+        assert_eq!(
+            sched.server_health(0).cooldown_until,
+            Some(t1 + Duration::from_millis(15_000))
+        );
+        let t2 = t1 + Duration::from_millis(15_001);
+        sched.on_error(0, t2, FetchFailKind::Timeout, t2);
+        assert_eq!(
+            sched.server_health(0).cooldown_until,
+            Some(t2 + Duration::from_millis(60_000))
+        );
+        let t3 = t2 + Duration::from_millis(60_001);
+        sched.on_error(0, t3, FetchFailKind::Timeout, t3);
+        assert_eq!(
+            sched.server_health(0).cooldown_until,
+            Some(t3 + Duration::from_millis(60_000)),
+            "the ladder caps at one minute"
+        );
+        // A success restarts the ladder for the next FRESH blackhole failure; a timeout queued
+        // before the success is stale and must not park the recovered host.
+        sched.on_success(0, 1_000_000, Duration::from_millis(100), t3);
+        assert_eq!(sched.server_health(0).host_down_streak, 0);
+        sched.on_error(0, t3, FetchFailKind::Timeout, t3);
+        assert!(
+            sched.server_health(0).cooldown_until.is_none(),
+            "a timeout queued before the success must not park the recovered host"
+        );
+        let fresh = t3 + Duration::from_millis(1);
+        sched.on_error(0, fresh, FetchFailKind::Timeout, fresh);
+        assert_eq!(
+            sched.server_health(0).cooldown_until,
+            Some(fresh + Duration::from_millis(3_000)),
+            "a fresh failure after the success restarts the ladder at 3 s"
+        );
+    }
+
+    #[test]
+    fn fetch_scheduler_ignores_late_failures_from_a_pre_cooldown_batch() {
+        // Two chunk requests are dispatched together. The first Timeout parks the host for 3 s; the
+        // second (same batch, dispatched before the park) reports LATE after the cooldown expired.
+        // That is the same failure episode, not a new probe, and must not advance the ladder.
+        let servers = vec![srv("down")];
+        let mut sched = FetchScheduler::new(&servers, 2);
+        let t0 = Instant::now();
+        sched.on_error(0, t0, FetchFailKind::Timeout, t0);
+        assert_eq!(sched.server_health(0).host_down_streak, 1);
+        let late = t0 + Duration::from_millis(5_000);
+        sched.on_error(0, late, FetchFailKind::Timeout, t0);
+        assert_eq!(
+            sched.server_health(0).host_down_streak,
+            1,
+            "a late completion from the batch already in flight is not fresh evidence"
+        );
+        assert_eq!(
+            sched.server_health(0).cooldown_until,
+            Some(t0 + Duration::from_millis(3_000)),
+            "an old-cohort completion must not extend or re-arm the park"
+        );
+        // A request dispatched after the park began is fresh evidence: 15 s.
+        let fresh = late + Duration::from_millis(3_100);
+        sched.on_error(0, fresh, FetchFailKind::Timeout, fresh);
+        assert_eq!(sched.server_health(0).host_down_streak, 2);
+        assert_eq!(
+            sched.server_health(0).cooldown_until,
+            Some(fresh + Duration::from_millis(15_000))
+        );
+    }
+
+    #[test]
+    fn fetch_scheduler_answered_error_resets_streak_but_keeps_park_timestamp() {
+        // Steam-path parity: a 5xx proves the host answers (streak resets), but a timeout queued
+        // before that answer must not advance the ladder or re-arm an expired park.
+        let servers = vec![srv("down")];
+        let mut sched = FetchScheduler::new(&servers, 2);
+        let t0 = Instant::now();
+        sched.on_error(0, t0, FetchFailKind::Timeout, t0);
+        assert_eq!(sched.server_health(0).host_down_streak, 1);
+        sched.on_error(
+            0,
+            t0 + Duration::from_millis(1_000),
+            FetchFailKind::ServerFault,
+            t0,
+        );
+        assert_eq!(sched.server_health(0).host_down_streak, 0);
+        let queued = t0 + Duration::from_millis(4_000);
+        sched.on_error(0, queued, FetchFailKind::Timeout, t0);
+        assert_eq!(
+            sched.server_health(0).host_down_streak,
+            0,
+            "a queued timeout is not fresh evidence"
+        );
+        assert!(
+            sched
+                .server_health(0)
+                .cooldown_until
+                .map_or(true, |deadline| deadline <= queued),
+            "a queued timeout must not re-arm an expired park"
+        );
+        let fresh = t0 + Duration::from_millis(4_100);
+        sched.on_error(0, fresh, FetchFailKind::Timeout, fresh);
+        assert_eq!(sched.server_health(0).host_down_streak, 1);
+        assert_eq!(
+            sched.server_health(0).cooldown_until,
+            Some(fresh + Duration::from_millis(3_000))
+        );
+    }
+
+    #[test]
+    fn fetch_scheduler_ignores_old_cohort_failure_during_an_active_cooldown() {
+        // Steam-path parity with fetch_core: a staggered old-cohort timeout that reports while the
+        // park is still active must not advance the ladder or move the deadline.
+        let servers = vec![srv("down")];
+        let mut sched = FetchScheduler::new(&servers, 2);
+        let t0 = Instant::now();
+        sched.on_error(0, t0, FetchFailKind::Timeout, t0);
+        assert_eq!(
+            sched.server_health(0).cooldown_until,
+            Some(t0 + Duration::from_millis(3_000))
+        );
+        let during = t0 + Duration::from_millis(1_000);
+        sched.on_error(0, during, FetchFailKind::Timeout, t0);
+        assert_eq!(sched.server_health(0).host_down_streak, 1);
+        assert_eq!(
+            sched.server_health(0).cooldown_until,
+            Some(t0 + Duration::from_millis(3_000))
+        );
+    }
+
+    #[test]
+    fn fetch_scheduler_shares_health_across_duplicate_directory_entries() {
+        // The CDN directory can list the same host twice (different vhosts / load buckets): both
+        // entries must share one health row, so cooling entry 0 also parks entry 1 instead of the
+        // failing hostname being retried through the duplicate.
+        let servers = vec![srv("cdnA"), srv("cdnA"), srv("cdnB")];
+        let mut sched = FetchScheduler::new(&servers, 2);
+        assert_eq!(
+            sched.health.len(),
+            2,
+            "health is per distinct host, not per entry"
+        );
+        let now = Instant::now();
+        sched.on_error(0, now, FetchFailKind::Timeout, now);
+        assert_eq!(
+            sched.server_health(1).cooldown_until,
+            sched.server_health(0).cooldown_until
+        );
+        assert!(!sched.eligible(0, now) && !sched.eligible(1, now));
+        assert_eq!(sched.pick(now), Some(2), "the duplicated host is not retried through entry 1");
     }
 
     #[test]
@@ -5958,6 +7755,29 @@ rename, a missing hash and a new file all fall through to the normal walk"
              dir + symlink survive"
         );
         assert_eq!(m.files[3].linktarget, "Game/a.pk4");
+    }
+
+    #[test]
+    fn fetch_scheduler_rotates_entries_that_share_a_host() {
+        // Two directory entries for the same host share one health row; picks must alternate
+        // between them instead of always dialling the same entry.
+        let servers = vec![srv("same"), srv("same"), srv("other")];
+        let mut sched = FetchScheduler::new(&servers, 4);
+        let now = Instant::now();
+        assert_eq!(sched.pick(now), Some(0), "first cold pick");
+        assert_eq!(
+            sched.pick(now),
+            Some(1),
+            "second cold pick rotates to the duplicate entry"
+        );
+        sched.on_success(0, 10_000_000, Duration::from_millis(100), now);
+        assert_eq!(sched.pick(now), Some(2), "the unsampled host is still probed first");
+        sched.on_success(2, 1_000_000, Duration::from_millis(100), now);
+        let picks: Vec<usize> = (0..4).filter_map(|_| sched.pick(now)).collect();
+        assert!(
+            picks.contains(&0) && picks.contains(&1),
+            "both entries get used: {picks:?}"
+        );
     }
 
     #[test]

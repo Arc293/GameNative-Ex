@@ -1,5 +1,11 @@
 package app.gamenative.ui.model
 
+import app.gamenative.service.store.StoreAdapters
+import app.gamenative.service.store.StoreGames
+import app.gamenative.db.dao.StoreGameDao
+import app.gamenative.data.libraryAppId
+import app.gamenative.data.gameSource
+import app.gamenative.data.StoreGame
 import android.content.Context
 import android.net.Uri
 import androidx.compose.foundation.lazy.grid.LazyGridState
@@ -100,6 +106,7 @@ class LibraryViewModel @Inject constructor(
     private val gogGameDao: GOGGameDao,
     private val epicGameDao: EpicGameDao,
     private val amazonGameDao: AmazonGameDao,
+    private val storeGameDao: StoreGameDao,
     @ApplicationContext private val context: Context,
 ) : ViewModel() {
 
@@ -110,6 +117,10 @@ class LibraryViewModel @Inject constructor(
     var listState: LazyGridState by mutableStateOf(LazyGridState(0, 0))
 
     private val onInstallStatusChanged: (AndroidEvent.LibraryInstallStatusChanged) -> Unit = {
+        onFilterApps(paginationCurrentPage)
+    }
+
+    private val onAllowedAppsLoaded: (AndroidEvent.AllowedAppsLoaded) -> Unit = {
         onFilterApps(paginationCurrentPage)
     }
 
@@ -166,6 +177,7 @@ class LibraryViewModel @Inject constructor(
     private var gogGameList: List<GOGGame> = emptyList()
     private var epicGameList: List<EpicGame> = emptyList()
     private var amazonGameList: List<AmazonGame> = emptyList()
+    private var storeGameList: List<StoreGame> = emptyList()
     private var playHistoryByAppId: Map<String, Long> = emptyMap()
 
     @Volatile private var steamCollections: List<SteamCollection>? = null
@@ -184,6 +196,29 @@ class LibraryViewModel @Inject constructor(
     @Volatile private var cachedFeatured: app.gamenative.data.FeaturedItem? = null
     @Volatile private var cachedRecTeaser: Boolean = false
     @Volatile private var cachedRecLoading: Boolean = false
+
+    // True once this session's hero fetch resolved; until then the slot as last shown stands in.
+    @Volatile private var heroResolved: Boolean = false
+    @Volatile private var lastHeroSlot: app.gamenative.data.LibraryHeroSlot? = null
+    @Volatile private var lastHeroSlotRead: Boolean = false
+
+    // The first list waits for every local source's first read (or a short timeout) so it is
+    // published whole instead of growing and reordering source by source.
+    private val initialSourcesPending = java.util.Collections.synchronizedSet(
+        mutableSetOf("steam", "playHistory", "gog", "epic", "amazon", "store"),
+    )
+    @Volatile private var initialSourcesReady: Boolean = false
+
+    private fun onInitialSourceLoaded(source: String) {
+        if (initialSourcesReady) return
+        val nowReady = synchronized(initialSourcesPending) {
+            initialSourcesPending.remove(source) && initialSourcesPending.isEmpty()
+        }
+        if (nowReady) {
+            initialSourcesReady = true
+            onFilterApps(paginationCurrentPage)
+        }
+    }
 
     // Track debounce job for search
     private var searchDebounceJob: Job? = null
@@ -209,6 +244,15 @@ class LibraryViewModel @Inject constructor(
     }
 
     init {
+        // A source that never reports must not hold the first list back.
+        viewModelScope.launch(Dispatchers.IO) {
+            delay(1_500L)
+            if (!initialSourcesReady) {
+                initialSourcesReady = true
+                onFilterApps(paginationCurrentPage)
+            }
+        }
+
         viewModelScope.launch(Dispatchers.IO) {
             if (gpuName != "Unknown GPU") {
                 DeviceGameStatsCache.refreshIfStale(
@@ -269,6 +313,7 @@ class LibraryViewModel @Inject constructor(
                         appList = apps
                         onFilterApps(paginationCurrentPage)
                     }
+                    onInitialSourceLoaded("steam")
                 }
         }
 
@@ -279,6 +324,7 @@ class LibraryViewModel @Inject constructor(
                     playHistoryByAppId = playHistory
                     onFilterApps(paginationCurrentPage)
                 }
+                onInitialSourceLoaded("playHistory")
             }
         }
 
@@ -291,6 +337,7 @@ class LibraryViewModel @Inject constructor(
                     gogGameList = games
                     onFilterApps(paginationCurrentPage)
                 }
+                onInitialSourceLoaded("gog")
             }
         }
 
@@ -304,6 +351,7 @@ class LibraryViewModel @Inject constructor(
                 if (hasChanges) {
                     onFilterApps(paginationCurrentPage)
                 }
+                onInitialSourceLoaded("epic")
             }
         }
 
@@ -315,6 +363,17 @@ class LibraryViewModel @Inject constructor(
                 if (hasChanges) {
                     onFilterApps(paginationCurrentPage)
                 }
+                onInitialSourceLoaded("amazon")
+            }
+        }
+
+        viewModelScope.launch(Dispatchers.IO) {
+            storeGameDao.observeAll().collect { games ->
+                val hasChanges = storeGameList != games
+                storeGameList = games
+                if (hasChanges) onFilterApps(paginationCurrentPage)
+                onInitialSourceLoaded("store")
+                loadEmptyStoreTab()
             }
         }
 
@@ -380,6 +439,7 @@ class LibraryViewModel @Inject constructor(
         PluviaApp.events.on<AndroidEvent.RecommendationToggleChanged, Unit>(onRecommendationToggleChanged)
         PluviaApp.events.on<AndroidEvent.HiddenGamesSettingChanged, Unit>(onHiddenGamesSettingChanged)
         PluviaApp.events.on<AndroidEvent.LibraryTabsChanged, Unit>(onLibraryTabsChanged)
+        PluviaApp.events.on<AndroidEvent.AllowedAppsLoaded, Unit>(onAllowedAppsLoaded)
 
         refreshRecommendationHero()
     }
@@ -394,6 +454,14 @@ class LibraryViewModel @Inject constructor(
             )
         }
     }
+
+    private fun isTeaserDayNow(hasFeatured: Boolean, daySeed: Long): Boolean = LibraryLoadPolicy.isTeaserDay(
+        hasFeatured = hasFeatured,
+        showRecommendations = PrefManager.showRecommendations,
+        disclosureShown = PrefManager.recDisclosureShown,
+        dismissedDay = PrefManager.recTeaserDismissedDay,
+        daySeed = daySeed,
+    )
 
     private fun refreshRecommendationHero() {
         viewModelScope.launch(Dispatchers.IO) {
@@ -426,12 +494,10 @@ class LibraryViewModel @Inject constructor(
             // Frosted teaser: pre-consent only, never over a featured slot. Shows every day
             // until the first "Not now", then one day in three. A frosted day stays frosted
             // all day, dismissed or not.
-            val dismissedDay = PrefManager.recTeaserDismissedDay
-            cachedRecTeaser = hero.featured == null &&
-                PrefManager.showRecommendations &&
-                !PrefManager.recDisclosureShown &&
-                (dismissedDay == 0L || dismissedDay == daySeed || daySeed % 3 == 0L)
+            cachedRecTeaser = isTeaserDayNow(hasFeatured = hero.featured != null, daySeed = daySeed)
             cachedRecLoading = false
+            heroResolved = true
+            RecommendationRepository.saveLastHeroSlot(context, hero.featured, cachedRecommendation)
             onFilterApps(paginationCurrentPage)
         }
     }
@@ -444,6 +510,7 @@ class LibraryViewModel @Inject constructor(
         PluviaApp.events.off<AndroidEvent.RecommendationToggleChanged, Unit>(onRecommendationToggleChanged)
         PluviaApp.events.off<AndroidEvent.HiddenGamesSettingChanged, Unit>(onHiddenGamesSettingChanged)
         PluviaApp.events.off<AndroidEvent.LibraryTabsChanged, Unit>(onLibraryTabsChanged)
+        PluviaApp.events.off<AndroidEvent.AllowedAppsLoaded, Unit>(onAllowedAppsLoaded)
         super.onCleared()
     }
 
@@ -487,13 +554,38 @@ class LibraryViewModel @Inject constructor(
                 PrefManager.showAmazonInLibrary = newValue
                 _state.update { it.copy(showAmazonInLibrary = newValue) }
             }
+            else -> if (StoreGames.isStore(source)) {
+                val show = source in current.storesHiddenInLibrary
+                PrefManager.setShowStoreInLibrary(source, show)
+                _state.update { it.copy(storesHiddenInLibrary = if (show) it.storesHiddenInLibrary - source else it.storesHiddenInLibrary + source) }
+            }
         }
         onFilterApps(paginationCurrentPage)
     }
 
+    /** Whether the library is shown as the Shelf, which keeps a sort of its own. */
+    private var shelfLayoutShown = false
+
     fun onSortOptionChanged(sortOption: SortOption) {
-        PrefManager.librarySortOption = sortOption
+        if (shelfLayoutShown) {
+            PrefManager.shelfLibrarySortOption = sortOption
+        } else {
+            PrefManager.librarySortOption = sortOption
+        }
         _state.update { it.copy(currentSortOption = sortOption) }
+        onFilterApps()
+    }
+
+    fun onShelfLayoutShown(shown: Boolean) {
+        if (shown == shelfLayoutShown) return
+        shelfLayoutShown = shown
+        val sort = LibrarySortUtils.effectiveSortOption(
+            shelf = shown,
+            userSort = PrefManager.librarySortOption,
+            shelfSort = if (shown) PrefManager.shelfLibrarySortOption else null,
+        )
+        if (sort == _state.value.currentSortOption) return
+        _state.update { it.copy(currentSortOption = sort) }
         onFilterApps()
     }
 
@@ -505,6 +597,27 @@ class LibraryViewModel @Inject constructor(
         if (tab !in _state.value.visibleLibraryTabs) return
         _state.update { it.copy(currentTab = tab) }
         onFilterApps(0) // Reset to first page and refresh
+        loadEmptyStoreTab()
+    }
+
+    private val storeLibrariesRequested = java.util.Collections.synchronizedSet(mutableSetOf<GameSource>())
+
+    /**
+     * An account signed in before its store had a library (or on another screen) has no rows, and an
+     * empty tab cannot be pulled to refresh; opening the tab loads that store's library once per run.
+     */
+    private fun loadEmptyStoreTab() {
+        val store = _state.value.currentTab.store ?: return
+        if (storeGameList.any { it.source == store.name } || !StoreGames.isSignedIn(context, store)) return
+        if (!storeLibrariesRequested.add(store)) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _state.update { it.copy(isRefreshing = true) }
+            try {
+                StoreGames.refreshLibrary(context, store)
+            } finally {
+                _state.update { it.copy(isRefreshing = false) }
+            }
+        }
     }
 
     fun onNextTab() {
@@ -514,6 +627,7 @@ class LibraryViewModel @Inject constructor(
             currentState.copy(currentTab = nextTab)
         }
         onFilterApps(0)
+        loadEmptyStoreTab()
     }
 
     fun onPreviousTab() {
@@ -523,6 +637,7 @@ class LibraryViewModel @Inject constructor(
             currentState.copy(currentTab = previousTab)
         }
         onFilterApps(0)
+        loadEmptyStoreTab()
     }
 
     private fun updateVisibleLibraryTabs(visibleTabs: List<LibraryTab>) {
@@ -649,10 +764,12 @@ class LibraryViewModel @Inject constructor(
                     Timber.tag("LibraryViewModel").i("Triggering Amazon library refresh")
                     AmazonService.triggerLibrarySync(context)
                 }
+                StoreGames.refreshSignedIn(context)
             } catch (e: Exception) {
                 Timber.tag("LibraryViewModel").e(e, "Failed to refresh owned games from server")
             } finally {
-                onFilterApps(0).join()
+                // Keep the loaded pages so the list refreshes in place without losing scroll.
+                onFilterApps(paginationCurrentPage).join()
                 // Fetch compatibility for current page after refresh
                 val currentPageGames = _state.value.appInfoList.map { it.name }
                 if (currentPageGames.isNotEmpty()) {
@@ -720,6 +837,10 @@ class LibraryViewModel @Inject constructor(
             val libraryItem = CustomGameScanner.createLibraryItemFromFolder(normalizedPath)
             if (libraryItem == null) {
                 Timber.tag("LibraryViewModel").w("Selected folder is not a valid custom game: $normalizedPath")
+                // without storage access the access request is already on screen
+                if (CustomGameScanner.hasStoragePermission(context, normalizedPath)) {
+                    SnackbarManager.show(context.getString(R.string.custom_game_folder_add_failed))
+                }
                 return@launch
             }
 
@@ -776,7 +897,16 @@ class LibraryViewModel @Inject constructor(
         filterJob?.cancel()
         val job = viewModelScope.launch(Dispatchers.IO) {
             if (generation != filterGeneration.get()) return@launch
-            _state.update { it.copy(isLoading = true) }
+            // Until every local source has been read once, a pass would publish a partial list
+            // that then grows and reorders; the pass that completes the set publishes it whole.
+            if (!initialSourcesReady) return@launch
+            // Loading (skeletons) only while nothing is shown; a refresh keeps the current list
+            // on screen and replaces it in place when this pass publishes.
+            _state.update { it.copy(isLoading = LibraryLoadPolicy.showLoading(it.appInfoList.size)) }
+            if (!lastHeroSlotRead) {
+                lastHeroSlot = RecommendationRepository.loadLastHeroSlot(context)
+                lastHeroSlotRead = true
+            }
 
             val currentState = _state.value
             val currentFilter = AppFilter.getAppType(currentState.appInfoSortType)
@@ -794,6 +924,8 @@ class LibraryViewModel @Inject constructor(
                 return status == GameCompatibilityStatus.COMPATIBLE || status == GameCompatibilityStatus.GPU_COMPATIBLE
             }
 
+            val allowedApps = SteamService.parentalControlState.resolveAllowedAppIds { PrefManager.parentalAllowedAppIds }
+
             val steamOwnerTypeFiltered: List<SteamApp> = appList
                 .asSequence()
                 .filter { item ->
@@ -805,11 +937,14 @@ class LibraryViewModel @Inject constructor(
                         } ?: emptyList()
                     }.let { owners ->
                         if (owners.isEmpty()) {
-                            true // no owner info ⇒ don’t filter the item out
+                            true // no owner info ⇒ don't filter the item out
                         } else {
                             owners.any { item.ownerAccountId.contains(it) }
                         }
                     }
+                }
+                .filter { item ->
+                    allowedApps?.contains(item.id) ?: true
                 }
                 .filter { item ->
                     val inTypeBucket = !item.isVrOnly && currentFilter.any { item.type == it }
@@ -915,6 +1050,7 @@ class LibraryViewModel @Inject constructor(
 
             fun lastPlayedFor(appId: String): Long = playHistoryByAppId[appId] ?: 0L
 
+
             val licensedDepotMap = SteamService.buildLicensedDepotMap(filteredSteamApps)
 
             // Added this to avoid duplicate from custom imported steam game
@@ -967,7 +1103,13 @@ class LibraryViewModel @Inject constructor(
             val customEntries = customGameItems
                 .filter { !steamEntriesAppIds.contains(it.appId) } // Filter out imported steam appId
                 .filter { passesStatsFilters(currentState, it.gameSource, it.name) }
-                .map { LibraryEntry(it, true, lastPlayed = lastPlayedFor(it.appId)) }
+                .map { item ->
+                    LibraryEntry(
+                        item,
+                        true,
+                        lastPlayed = lastPlayedFor(item.appId),
+                    )
+                }
 
             // Filter GOG games
             val filteredGOGGames = gogGameList
@@ -1110,6 +1252,36 @@ class LibraryViewModel @Inject constructor(
                     )
                 }
 
+            val storeInstalledOnly = currentState.currentTab.installedOnly || currentState.appInfoSortType.contains(AppFilter.INSTALLED)
+            val storeEntries = storeGameList
+                .asSequence()
+                .filter { StoreGames.isSignedIn(context, it.gameSource()) }
+                .filter { currentState.searchQuery.isEmpty() || matches(it.title, currentState.searchQuery) }
+                .filter { !storeInstalledOnly || it.isInstalled }
+                .filter { passesCompatibleFilter(it.title) }
+                .filter { passesStatsFilters(currentState, it.gameSource(), it.title) }
+                .map { game ->
+                    val appId = game.libraryAppId()
+                    LibraryEntry(
+                        item = LibraryItem(
+                            index = 0,
+                            appId = appId,
+                            name = game.title,
+                            iconHash = game.iconUrl.ifEmpty { game.coverUrl },
+                            capsuleImageUrl = game.coverUrl.ifEmpty { game.iconUrl },
+                            headerImageUrl = game.heroUrl.ifEmpty { game.coverUrl },
+                            heroImageUrl = game.heroUrl.ifEmpty { game.coverUrl },
+                            logoImageUrl = if (game.heroUrl.isEmpty()) "" else StoreAdapters.of(game.gameSource())?.logoUrl(game).orEmpty(),
+                            isShared = false,
+                            gameSource = game.gameSource(),
+                            sizeBytes = game.installSize,
+                        ),
+                        isInstalled = game.isInstalled,
+                        lastPlayed = lastPlayedFor(appId),
+                    )
+                }
+                .toList()
+
             // Calculate installed counts
             val gogInstalledCount = filteredGOGGames.count { it.isInstalled }
             val epicInstalledCount = filteredEpicGames.count { it.isInstalled }
@@ -1157,6 +1329,8 @@ class LibraryViewModel @Inject constructor(
             } else {
                 currentTab.showEpic
             }) && EpicService.hasStoredCredentials(context)
+
+            val hiddenStores = if (currentTab == app.gamenative.ui.enums.LibraryTab.ALL) currentState.storesHiddenInLibrary else emptySet()
 
             val includeAmazon = (if (currentTab == app.gamenative.ui.enums.LibraryTab.ALL) {
                 currentState.showAmazonInLibrary
@@ -1230,6 +1404,9 @@ class LibraryViewModel @Inject constructor(
                 if (includeGOG && !steamListFilterSelected) addAll(gogEntries)
                 if (includeEpic && !steamListFilterSelected) addAll(epicEntries)
                 if (includeAmazon && !steamListFilterSelected) addAll(amazonEntries)
+                if (!steamListFilterSelected) {
+                    addAll(storeEntries.filter { currentTab.includesStore(it.item.gameSource) && it.item.gameSource !in hiddenStores })
+                }
             }.let { entries ->
                 if (currentTab == app.gamenative.ui.enums.LibraryTab.FAVORITES) {
                     FavoritesUtils.filter(entries, favoriteIds) { it.item.appId }
@@ -1261,9 +1438,23 @@ class LibraryViewModel @Inject constructor(
             var pagedList = combined.take(endIndex)
 
             // Prepend the hero (featured > recommendation) as first item on ALL tab when
-            // enabled and not searching.
-            val featured = cachedFeatured
-            val rec = cachedRecommendation
+            // enabled and not searching. Until this session's fetch resolves, the slot as last
+            // shown stands in, so the card comes with the first list and is replaced in place
+            // (same "HERO_SLOT" key, same position) rather than inserted later.
+            val resolved = heroResolved
+            val storedSlot = lastHeroSlot
+            val (featured, rec) = LibraryLoadPolicy.heroSlot(
+                freshResolved = resolved,
+                freshFeatured = cachedFeatured,
+                freshRecommendation = cachedRecommendation,
+                cachedFeatured = storedSlot?.featured,
+                cachedRecommendation = storedSlot?.recommendation,
+            )
+            val recTeaser = if (resolved) {
+                cachedRecTeaser
+            } else {
+                isTeaserDayNow(hasFeatured = false, daySeed = System.currentTimeMillis() / (24L * 60 * 60 * 1000))
+            }
             if (PrefManager.showRecommendations
                 && currentTab == LibraryTab.ALL
                 && currentState.searchQuery.isEmpty()
@@ -1287,14 +1478,17 @@ class LibraryViewModel @Inject constructor(
                         index = -1,
                         appId = "RECOMMENDED_${rec.id}",
                         name = rec.name,
-                        heroImageUrl = rec.heroImageUrl,
+                        // GOG's store background fades to white, so the tile takes the landscape
+                        // cover and the backdrop a screenshot when the recommendation has them.
+                        heroImageUrl = rec.backdropImageUrl ?: rec.heroImageUrl,
+                        headerImageUrl = rec.headerImageUrl ?: rec.heroImageUrl,
                         capsuleImageUrl = rec.capsuleImageUrl,
                         iconHash = rec.iconUrl ?: rec.capsuleImageUrl,
                         isRecommended = true,
                         recommendedGameId = rec.id,
                         recSource = "hero",
                         gameSource = GameSource.STEAM,
-                        isRecTeaser = cachedRecTeaser || cachedRecLoading,
+                        isRecTeaser = recTeaser || cachedRecLoading,
                         isRecLoading = cachedRecLoading,
                     )
                     else -> null
@@ -1324,6 +1518,7 @@ class LibraryViewModel @Inject constructor(
                 if (GOGService.hasStoredCredentials(context)) addAll(gogEntries)
                 if (EpicService.hasStoredCredentials(context)) addAll(epicEntries)
                 if (AmazonService.hasStoredCredentials(context)) addAll(amazonEntries)
+                addAll(storeEntries)
             }.mapTo(mutableSetOf()) { it.item.appId }
             if (generation != filterGeneration.get()) return@launch
             favoriteEligibleAppIds = favoriteEligible
@@ -1341,12 +1536,14 @@ class LibraryViewModel @Inject constructor(
                         (if (currentState.showCustomGamesInLibrary) customEntries.size else 0) +
                         (if (currentState.showGOGInLibrary && GOGService.hasStoredCredentials(context)) gogEntries.size else 0) +
                         (if (currentState.showEpicInLibrary && EpicService.hasStoredCredentials(context)) epicEntries.size else 0) +
-                        (if (currentState.showAmazonInLibrary && AmazonService.hasStoredCredentials(context)) amazonEntries.size else 0),
+                        (if (currentState.showAmazonInLibrary && AmazonService.hasStoredCredentials(context)) amazonEntries.size else 0) +
+                        storeEntries.count { it.item.gameSource !in currentState.storesHiddenInLibrary },
                     steamCount = if (currentState.showSteamInLibrary) steamEntries.size else 0,
                     gogCount = if (currentState.showGOGInLibrary && GOGService.hasStoredCredentials(context)) gogEntries.size else 0,
                     epicCount = if (currentState.showEpicInLibrary && EpicService.hasStoredCredentials(context)) epicEntries.size else 0,
                     amazonCount = if (currentState.showAmazonInLibrary && AmazonService.hasStoredCredentials(context)) amazonEntries.size else 0,
                     localCount = if (currentState.showCustomGamesInLibrary) customEntries.size else 0,
+                    storeCounts = storeEntries.groupingBy { it.item.gameSource }.eachCount(),
                     steamCollectionCounts = steamCollectionCounts,
                     curatedListCounts = curatedListCounts,
                     favoritesCount = FavoritesUtils.countPresent(favoriteIds, favoriteEligible),

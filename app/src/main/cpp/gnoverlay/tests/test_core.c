@@ -342,6 +342,21 @@ static void test_lookup_and_symlinks(void)
     struct stat st;
     CHECK(h_stat(P(U, "dosdevices/c:"), &st, 0) == 0 && S_ISLNK(st.st_mode));
     CHECK(h_stat(P(U, "dosdevices/c:"), &st, 1) == 0 && S_ISDIR(st.st_mode));
+    CHECK(h_stat(P(U, "dosdevices/c:/"), &st, 0) == 0 && S_ISDIR(st.st_mode));
+    CHECK(h_stat(P(U, "dosdevices/c:/."), &st, 0) == 0 && S_ISDIR(st.st_mode));
+    CHECK(h_stat(P(U, "dosdevices/z:/"), &st, 0) == 0 && S_ISDIR(st.st_mode));
+    char game[GNO_PATH_MAX], ext[GNO_PATH_MAX], drive[GNO_PATH_MAX], up[GNO_PATH_MAX];
+    struct stat want;
+    snprintf(ext, sizeof(ext), "%s/ext", ROOT);
+    snprintf(game, sizeof(game), "%s/ext/game", ROOT);
+    snprintf(drive, sizeof(drive), "%s/dosdevices/e:", U);
+    snprintf(up, sizeof(up), "%s/dosdevices/e://..", U);
+    mkdir(ext, 0755);
+    mkdir(game, 0755);
+    CHECK(symlink(game, drive) == 0);
+    CHECK(stat(ext, &want) == 0 && h_stat(up, &st, 1) == 0 && st.st_ino == want.st_ino);
+    CHECK(stat(P(U, "."), &want) == 0 && h_stat(P(U, "dosdevices/c:/.."), &st, 1) == 0 && st.st_ino == want.st_ino);
+    unlink(drive);
     CHECK(h_stat(P(U, "dosdevices/z:/etc"), &st, 1) == 0 && S_ISDIR(st.st_mode));
     CHECK(h_stat(P(U, "nope/x"), &st, 1) < 0 && errno == ENOENT);
     CHECK(h_stat(P(U, "system.reg/x"), &st, 1) < 0 && (errno == ENOENT || errno == ENOTDIR));
@@ -633,6 +648,28 @@ static void test_listing(void)
     if (d) gno_closedir(d);
 }
 
+static void test_hidden_names(void)
+{
+    mkdir(P(U, "drive_c/game"), 0755);
+    mkdir(P(L, "drive_c/game"), 0755);
+    CHECK(mkdir(P(U, "drive_c/game/.DepotDownloader"), 0755) == 0);
+    CHECK(mkdir(P(L, "drive_c/game/.DownloadInfo"), 0755) == 0);
+    CHECK(h_write(P(L, "drive_c/game/game.exe"), O_WRONLY | O_CREAT, "x") == 0);
+    char *l = h_list(P(U, "drive_c/game"));
+    CHECK(l && !strcmp(l, ".DepotDownloader,.DownloadInfo,game.exe"));
+    gno_set_hidden(".DepotDownloader:.DownloadInfo::.:..:bad/name");
+    CHECK(gno_hidden_name(".DepotDownloader") && gno_hidden_name(".DownloadInfo"));
+    CHECK(!gno_hidden_name("game.exe") && !gno_hidden_name(".") && !gno_hidden_name("bad/name"));
+    l = h_list(P(U, "drive_c/game"));
+    CHECK(l && !strcmp(l, "game.exe"));
+    struct stat st;
+    CHECK(stat(P(U, "drive_c/game/.DepotDownloader"), &st) == 0);
+    gno_set_hidden("");
+    CHECK(!gno_hidden_name(".DepotDownloader"));
+    l = h_list(P(U, "drive_c/game"));
+    CHECK(l && !strcmp(l, ".DepotDownloader,.DownloadInfo,game.exe"));
+}
+
 static void test_fontconfig_rename(gno_ops *ops)
 {
     char up[GNO_PATH_MAX], lo[GNO_PATH_MAX], fc[GNO_PATH_MAX], src[GNO_PATH_MAX], dst[GNO_PATH_MAX];
@@ -824,6 +861,7 @@ int main(void)
     test_rename();
     test_symlink();
     test_listing();
+    test_hidden_names();
     test_fuzz_normalize();
     test_dlsym_pick();
     test_copy_up_race();

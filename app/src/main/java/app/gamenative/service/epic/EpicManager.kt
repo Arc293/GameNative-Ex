@@ -433,6 +433,11 @@ class EpicManager @Inject constructor(
             return ""
         }
 
+        EpicInstallState.read(game.installPath)?.launchExecutable(installDir)?.let { launchExe ->
+            Timber.tag("Epic").i("Using the manifest's launch executable: $launchExe")
+            return launchExe
+        }
+
         // Try to find the main executable
         // Common patterns: Game.exe, GameName.exe, or in Binaries/Win64/
         val exeFiles = installDir.walk()
@@ -769,6 +774,7 @@ class EpicManager @Inject constructor(
 
     suspend fun uninstall(appId: Int) {
         withContext(Dispatchers.IO) {
+            epicGameDao.uninstallDlcForTitle(appId)
             epicGameDao.uninstall(appId)
         }
     }
@@ -778,6 +784,8 @@ class EpicManager @Inject constructor(
             epicGameDao.getNonInstalledGames()
         }
     }
+
+    suspend fun getInstalledGames(): List<EpicGame> = withContext(Dispatchers.IO) { epicGameDao.getInstalledGames() }
 
     /**
      * Start background sync (called after login)
@@ -1080,6 +1088,40 @@ class EpicManager @Inject constructor(
     }
 
     /**
+     * License agreements of the game (catalog `eulaIds`) that the account has not accepted. The
+     * Epic launcher asks for these before a launch; without them the game's own sign-in fails.
+     * The key list is cached per app-name; the acceptance state is always read fresh.
+     */
+    suspend fun pendingEulas(context: Context, game: EpicGame, locale: String): List<EpicEula> = withContext(Dispatchers.IO) {
+        try {
+            val credentials = EpicAuthManager.getStoredCredentials(context).getOrNull() ?: return@withContext emptyList()
+            val cacheDir = File(context.filesDir, "epic/eula_ids").also { it.mkdirs() }
+            val cacheFile = File(cacheDir, "${game.appName.sanitizeForFilename()}.txt")
+            val cached = cacheFile.exists() && System.currentTimeMillis() - cacheFile.lastModified() < DEPLOYMENT_ID_CACHE_TTL_MS
+            val keys = if (cached) {
+                cacheFile.readText()
+            } else {
+                val item = fetchCatalogItem(game.namespace, game.catalogId, credentials.accessToken) ?: return@withContext emptyList()
+                val ids = item.optJSONArray("eulaIds")
+                (0 until (ids?.length() ?: 0)).joinToString(",") { ids!!.optString(it) }.also { cacheFile.writeText(it) }
+            }
+            Regex("\\w+").findAll(keys).map { it.value }.distinct().toList().mapNotNull { key ->
+                EpicAuthClient.pendingEula(credentials.accessToken, credentials.accountId, key, locale)
+                    .onFailure { Timber.tag("Epic").w("Could not read agreement $key for ${game.appName}: ${it.message}") }
+                    .getOrNull()
+            }
+        } catch (e: Exception) {
+            Timber.tag("Epic").e(e, "Exception reading agreements for ${game.appName}")
+            emptyList()
+        }
+    }
+
+    suspend fun acceptEula(context: Context, eula: EpicEula): Boolean {
+        val credentials = EpicAuthManager.getStoredCredentials(context).getOrNull() ?: return false
+        return EpicAuthClient.acceptEula(credentials.accessToken, credentials.accountId, eula).isSuccess
+    }
+
+    /**
      * Fetch `customAttributes.AdditionalCommandLine` from the Epic catalog API.
      * Mirrors legendary `Game.additional_command_line`. Cached per app-name with
      * the same TTL as deployment ids.
@@ -1149,9 +1191,18 @@ class EpicManager @Inject constructor(
                 val local = File(installDir, f.filename)
                 local.isFile && local.length() == f.fileSize
             }
-            val state = EpicInstallState(
-                buildVersion = if (matches) manifest.meta?.buildVersion ?: "" else "",
-                language = containerLanguage,
+            val meta = manifest.meta.takeIf { matches }
+            val state = (
+                EpicInstallState.read(installPath) ?: EpicInstallState(
+                    buildVersion = meta?.buildVersion ?: "",
+                    language = containerLanguage,
+                    prereqIds = meta?.prereqIds.orEmpty(),
+                    prereqName = meta?.prereqName.orEmpty(),
+                    prereqPath = meta?.prereqPath.orEmpty(),
+                )
+            ).copy(
+                launchExe = manifest.meta?.launchExe.orEmpty(),
+                launchCommand = manifest.meta?.launchCommand.orEmpty(),
             )
             EpicInstallState.write(installPath, state)
             Timber.tag("Epic").i("Backfilled install state for ${game.appName}: matchesLatest=$matches version=${state.buildVersion}")
@@ -1194,7 +1245,13 @@ class EpicManager @Inject constructor(
             val manifest = app.gamenative.service.epic.manifest.EpicManifest.readAll(manifestData.manifestBytes)
 
             // Required-only sizes for detail page display (download uses container language via getSizesForSelectedInstallTags elsewhere).
-            val (downloadSize, installSize) = app.gamenative.service.epic.manifest.ManifestUtils.getSizesForSelectedInstallTags(manifest, emptyList())
+            // DLC downloads write every file in their manifest, so their sizes cover the whole manifest.
+            val (downloadSize, installSize) = if (game.isDLC) {
+                app.gamenative.service.epic.manifest.ManifestUtils.getTotalDownloadSize(manifest) to
+                    app.gamenative.service.epic.manifest.ManifestUtils.getTotalInstalledSize(manifest)
+            } else {
+                app.gamenative.service.epic.manifest.ManifestUtils.getSizesForSelectedInstallTags(manifest, emptyList())
+            }
             Timber.tag("Epic").d(
                 "Manifest stats for $appName: version=${manifest.version}, featureLevel=${manifest.meta?.featureLevel}, " +
                     "buildVersion=${manifest.meta?.buildVersion}, buildId=${manifest.meta?.buildId}",

@@ -1,11 +1,11 @@
 package com.winlator.container;
 
+import app.gamenative.data.GameSource;
 import android.os.Environment;
 import android.util.Log;
 
 import com.winlator.box86_64.Box86_64Preset;
 import com.winlator.core.DefaultVersion;
-import com.winlator.core.envvars.EnvVars;
 import com.winlator.core.FileUtils;
 import com.winlator.core.KeyValueSet;
 import com.winlator.core.WineInfo;
@@ -13,14 +13,18 @@ import com.winlator.core.WineThemeManager;
 import com.winlator.fexcore.FEXCorePreset;
 import com.winlator.winhandler.WinHandler;
 import com.winlator.xenvironment.ImageFs;
-import com.winlator.xenvironment.components.PulseAudioComponent;
 
 import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.File;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.Locale;
+import java.util.Set;
 
 public class Container {
     public enum XrControllerMapping {
@@ -41,13 +45,25 @@ public class Container {
     public static final String DEFAULT_SCREEN_SIZE_4_3 = "1280x960";
     public static final String DEFAULT_GRAPHICS_DRIVER = DefaultVersion.DEFAULT_GRAPHICS_DRIVER;
     public static final String DEFAULT_AUDIO_DRIVER = "pulseaudio";
+    public static final String AUDIO_DRIVER_GNAUDIO = "gnaudio";
     public static final String DEFAULT_EMULATOR = "FEXCore";
     public static final String DEFAULT_DXWRAPPER = "dxvk";
     public static final String DEFAULT_DISPLAY_RENDERER = "vulkan";
+    public static final String DISPLAY_SERVER_X11 = "x11";
+    public static final String DISPLAY_SERVER_GAMESCOPE = "gamescope";
+    /** Gamescope scans out through ASurfaceControl/ASurfaceTransaction, which libandroid only exports from API 29 (Android 10). */
+    public static final int GAMESCOPE_MIN_SDK = 29;
     public static final String DEFAULT_DDRAWRAPPER = "none";
     public static final String DEFAULT_DXWRAPPERCONFIG = "version=" + DefaultVersion.DXVK + ",framerate=0,maxDeviceMemory=0,async=" + DefaultVersion.ASYNC + ",asyncCache=" + DefaultVersion.ASYNC_CACHE + ",vkd3dVersion=" + DefaultVersion.VKD3D + ",vkd3dLevel=12_1" + ",ddrawrapper=" + Container.DEFAULT_DDRAWRAPPER + ",csmt=3" + ",gpuName=NVIDIA GeForce GTX 480" + ",videoMemorySize=2048" + ",strict_shader_math=1" + ",OffscreenRenderingMode=fbo" + ",renderer=gl";;
-    public static final String DEFAULT_GRAPHICSDRIVERCONFIG = "vulkanVersion=1.3" + ",version=" + DefaultVersion.WRAPPER + ",blacklistedExtensions=" + ",maxDeviceMemory=0" + ",presentMode=mailbox" + ",syncFrame=0" + ",disablePresentWait=0" + ",resourceType=auto" + ",bcnEmulation=auto" + ",bcnEmulationType=compute" + ",bcnEmulationCache=0" + ",gpuName=Device";
+    public static final String DEFAULT_GRAPHICSDRIVERCONFIG = "vulkanVersion=1.3" + ",version=" + DefaultVersion.WRAPPER + ",blacklistedExtensions=" + ",maxDeviceMemory=0" + ",presentMode=mailbox" + ",syncFrame=0" + ",disablePresentWait=0" + ",resourceType=auto" + ",bcnEmulation=auto" + ",bcnEmulationType=compute" + ",bcnEmulationCache=1" + ",gpuName=Device";
     public static final String DEFAULT_WINCOMPONENTS = "direct3d=1,directsound=1,directinput8=0,directinput=0,directmusic=0,directshow=0,directplay=0,vcrun2010=1,wmdecoder=1,opengl=0";
+    /**
+     * Wincomponents outside DEFAULT_WINCOMPONENTS that redist detection adds to a container: the
+     * vcrun families of RedistInstallerExtractor.FAMILY_MAJOR_VERSIONS, PhysXLayout.COMPONENT and
+     * the DirectX xaudio of SteamRedistDepots. Loading keeps them with their stored value.
+     */
+    public static final Set<String> REDIST_WINCOMPONENTS = Collections.unmodifiableSet(new LinkedHashSet<>(Arrays.asList(
+            "vcrun2005", "vcrun2008", "vcrun2012", "vcrun2013", "vcrun2022", "xaudio", "physx")));
     public static final String FALLBACK_WINCOMPONENTS = "direct3d=1,directsound=1,directinput8=0,directinput=0,directmusic=1,directshow=1,directplay=1,vcrun2010=1,wmdecoder=1,opengl=0";
     public static final String[] MEDIACONV_ENV_VARS = {
             "MEDIACONV_AUDIO_DUMP_FILE=/data/data/" + app.gamenative.BuildConfig.APPLICATION_ID + "/files/imagefs/home/xuser/audio.dmp",
@@ -73,8 +89,14 @@ public class Container {
     public static final String STEAM_TYPE_LIGHT = "light";
     public static final String STEAM_TYPE_ULTRALIGHT = "ultralight";
     public static final String STEAM_TYPE_HEADLESS = "headless";
+
+    public static final String RUNTIME_WINE = "wine";
+    public static final String RUNTIME_WEBVIEW = "webview";
+
     public static final String GLIBC = "glibc";
     public static final String BIONIC = "bionic";
+    // variant=html5 ⇔ runtime=webview, enforced in setContainerVariant + setRuntime.
+    public static final String CONTAINER_VARIANT_HTML5 = "html5";
     public static final byte MAX_DRIVE_LETTERS = 8;
     public final String id;
     private String name;
@@ -86,12 +108,14 @@ public class Container {
     private String graphicsDriverConfig = DEFAULT_GRAPHICSDRIVERCONFIG;
     private String rendererPresentMode = "fifo";
     private String displayRenderer = Container.DEFAULT_DISPLAY_RENDERER;
+    private String displayServer = DefaultVersion.DISPLAY_SERVER;
     private int xrRefreshRate = 72;
     private int xrRenderScale = 100;
     private boolean sfCompatMode = true;
     private String wincomponents = DEFAULT_WINCOMPONENTS;
     private String audioDriver = DEFAULT_AUDIO_DRIVER;
     private boolean pulseaudioLowLatency = false;
+    private boolean gnaudioLowLatency = false;
     /** Exposes the Android microphone to Wine/Proton as a capture device. Opt-in, off by default. */
     private boolean micEnabled = false;
     private String drives = DEFAULT_DRIVES;
@@ -100,6 +124,9 @@ public class Container {
     private boolean launchImmersiveMode = app.gamenative.BuildConfig.XR_BUILD;
     private boolean launchRealSteam;
     private boolean launchBionicSteam;
+    private static final String ANTICHEAT_ACCEPTED_EXTRA = "anticheatAccepted";
+    private boolean enableAnticheat;
+    private boolean anticheatUserSet;
     private boolean allowSteamUpdates;
     private boolean wow64Mode = true;
     private boolean needsUnpacking = true;
@@ -132,7 +159,6 @@ public class Container {
     private String executablePath = ""; // Executable path for container
     private boolean sdlControllerAPI;
     private boolean fasterExternalLoading;
-    private boolean disableLibredirect;
     private boolean disableEpicOverlay;
 
     // Preferred game language for Goldberg force_language.txt
@@ -147,6 +173,8 @@ public class Container {
     private boolean touchscreenMode = app.gamenative.BuildConfig.XR_BUILD;
     // Shooter mode
     private boolean shooterMode = true;
+    // Open the keyboard when a game under headless Steam asks for text
+    private boolean openKeyboardOnGameRequest = true;
     // Serialised JSON gesture configuration (used when touchscreenMode is true)
     private String gestureConfig = "";
     // Serialised JSON shooter mode configuration (used when shooterMode is true)
@@ -157,6 +185,8 @@ public class Container {
     private boolean externalDisplaySwap = false;
     // Prefer DRI3 WSI path
     private boolean useDRI3 = true;
+    // Enable HDR output when a Gamescope session renders the display
+    private boolean hdrEnabled = false;
     // Steam client flavour: headless (steamhost, no client UI) or the Valve GUI client under
     // one of the Box64 RC configs (normal, light, ultralight)
     private String steamType = DefaultVersion.STEAM_TYPE;
@@ -185,6 +215,9 @@ public class Container {
     private String containerVariant = DEFAULT_VARIANT;
 
     private String basePrefix = "";
+
+    // pre-html5 containers have no runtime key in json
+    private String runtime = RUNTIME_WINE;
 
     public String getGraphicsDriverVersion() {
         return graphicsDriverVersion;
@@ -291,6 +324,8 @@ public class Container {
 
     public String getDisplayRenderer() { return displayRenderer; }
 
+    public String getDisplayServer() { return displayServer; }
+
     public int getXrRefreshRate() { return xrRefreshRate; }
 
     public void setXrRefreshRate(int v) { this.xrRefreshRate = v; }
@@ -300,6 +335,21 @@ public class Container {
     public void setXrRenderScale(int v) { this.xrRenderScale = v; }
 
     public void setDisplayRenderer(String v) { this.displayRenderer = v; }
+
+    public void setDisplayServer(String v) { this.displayServer = v; }
+
+    /** Whether the gamescope display path can run on a device at this API level. */
+    public static boolean isGamescopeSupported(int sdkInt) {
+        return sdkInt >= GAMESCOPE_MIN_SDK;
+    }
+
+    public static String defaultDisplayServer(boolean isAdreno, int sdkInt) {
+        return isAdreno && isGamescopeSupported(sdkInt) ? DISPLAY_SERVER_GAMESCOPE : DISPLAY_SERVER_X11;
+    }
+
+    public static boolean isX11Display(String containerVariant, String displayServer) {
+        return !BIONIC.equalsIgnoreCase(containerVariant) || !DISPLAY_SERVER_GAMESCOPE.equalsIgnoreCase(displayServer);
+    }
 
     public boolean getSfCompatMode() { return sfCompatMode; }
 
@@ -327,6 +377,14 @@ public class Container {
 
     public void setPulseaudioLowLatency(boolean pulseaudioLowLatency) {
         this.pulseaudioLowLatency = pulseaudioLowLatency;
+    }
+
+    public boolean getGnaudioLowLatency() {
+        return gnaudioLowLatency;
+    }
+
+    public void setGnaudioLowLatency(boolean gnaudioLowLatency) {
+        this.gnaudioLowLatency = gnaudioLowLatency;
     }
 
     public boolean getMicEnabled() {
@@ -393,7 +451,18 @@ public class Container {
         this.launchImmersiveMode = launchImmersiveMode;
     }
 
+    /** A Steam game's x86-64 mode runs with the Steam client, whatever the stored setting says. */
     public boolean isLaunchRealSteam() {
+        return launchRealSteam || (isAnticheatEnabled() && isSteamGame());
+    }
+
+    private boolean isSteamGame() {
+        GameSource source = GameSource.Companion.fromContainerId(id);
+        return source == null || source == GameSource.STEAM;
+    }
+
+    /** The stored setting, without the x86-64 mode's launch-time choice. */
+    public boolean isLaunchRealSteamSetting() {
         return launchRealSteam;
     }
 
@@ -403,15 +472,54 @@ public class Container {
 
     /** Real Steam through the headless steamhost rather than the Valve GUI client. */
     public boolean isLaunchHeadlessSteam() {
-        return launchRealSteam && STEAM_TYPE_HEADLESS.equals(steamType);
+        return isLaunchRealSteam() && STEAM_TYPE_HEADLESS.equals(steamType);
     }
 
     public boolean isLaunchBionicSteam() {
+        return launchBionicSteam && !isAnticheatEnabled();
+    }
+
+    /** The stored setting, without the x86-64 mode's launch-time choice. */
+    public boolean isLaunchBionicSteamSetting() {
         return launchBionicSteam;
     }
 
     public void setLaunchBionicSteam(boolean launchBionicSteam) {
         this.launchBionicSteam = launchBionicSteam;
+    }
+
+    /**
+     * The game directory's 64-bit executables run as x86-64 Wine processes; see LinuxFexHybrid.
+     * The switch has no effect until the user accepts the launch warning for this game.
+     */
+    public boolean isAnticheatEnabled() {
+        return enableAnticheat && isAnticheatAccepted();
+    }
+
+    public boolean isAnticheatAccepted() {
+        return "1".equals(getExtra(ANTICHEAT_ACCEPTED_EXTRA));
+    }
+
+    public void setAnticheatAccepted() {
+        putExtra(ANTICHEAT_ACCEPTED_EXTRA, "1");
+    }
+
+    /** The stored switch, whoever set it. */
+    public boolean isEnableAnticheat() {
+        return enableAnticheat;
+    }
+
+    public void setEnableAnticheat(boolean enableAnticheat) {
+        this.enableAnticheat = enableAnticheat;
+    }
+
+    /** True once the user chose the switch's value; a known config then leaves it alone. */
+    public boolean isAnticheatUserSet() {
+        return anticheatUserSet;
+    }
+
+    public void setAnticheatUserSet(boolean anticheatUserSet) {
+        this.anticheatUserSet = anticheatUserSet;
     }
 
     public boolean isAllowSteamUpdates() {
@@ -436,14 +544,6 @@ public class Container {
 
     public void setFasterExternalLoading(boolean fasterExternalLoading) {
         this.fasterExternalLoading = fasterExternalLoading;
-    }
-
-    public boolean isDisableLibredirect() {
-        return disableLibredirect;
-    }
-
-    public void setDisableLibredirect(boolean disableLibredirect) {
-        this.disableLibredirect = disableLibredirect;
     }
 
     public boolean isDisableEpicOverlay() {
@@ -584,6 +684,9 @@ public class Container {
 
     public void setContainerVariant(String variant) {
         this.containerVariant = variant;
+        // html5 variant <=> webview runtime; leaving html5 reverts the runtime to wine.
+        if (CONTAINER_VARIANT_HTML5.equals(variant)) runtime = RUNTIME_WEBVIEW;
+        else if (RUNTIME_WEBVIEW.equals(runtime)) runtime = RUNTIME_WINE;
     }
 
     public String getContainerVariant() {
@@ -781,6 +884,7 @@ public class Container {
             if (!graphicsDriverConfig.isEmpty()) data.put("graphicsDriverConfig", graphicsDriverConfig);
             data.put("rendererPresentMode", rendererPresentMode);
             data.put("displayRendererMode", displayRenderer);
+            data.put("displayServer", displayServer);
             data.put("xrRefreshRate", xrRefreshRate);
             data.put("xrRenderScale", xrRenderScale);
             data.put("sfCompatMode", sfCompatMode);
@@ -788,6 +892,7 @@ public class Container {
             if (!dxwrapperConfig.isEmpty()) data.put("dxwrapperConfig", dxwrapperConfig);
             data.put("audioDriver", audioDriver);
             data.put("pulseaudioLowLatency", pulseaudioLowLatency);
+            data.put("gnaudioLowLatency", gnaudioLowLatency);
             data.put("micEnabled", micEnabled);
             data.put("wincomponents", wincomponents);
             data.put("drives", drives);
@@ -795,6 +900,8 @@ public class Container {
             data.put("launchImmersiveMode", launchImmersiveMode);
             data.put("launchRealSteam", launchRealSteam);
             data.put("launchBionicSteam", launchBionicSteam);
+            data.put("enableAnticheat", enableAnticheat);
+            data.put("anticheatUserSet", anticheatUserSet);
             data.put("allowSteamUpdates", allowSteamUpdates);
             data.put("inputType", inputType);
             data.put("dinputMapperType", dinputMapperType);
@@ -819,7 +926,6 @@ public class Container {
             data.put("needsUnpacking", needsUnpacking);
             data.put("sdlControllerAPI", sdlControllerAPI);
             data.put("fasterExternalLoading", fasterExternalLoading);
-            data.put("disableLibredirect", disableLibredirect);
             data.put("disableEpicOverlay", disableEpicOverlay);
             // Disable mouse input flag
             data.put("disableMouseInput", disableMouseInput);
@@ -827,6 +933,7 @@ public class Container {
             data.put("touchscreenMode", touchscreenMode);
             // Shooter mode flag
             data.put("shooterMode", shooterMode);
+            data.put("openKeyboardOnGameRequest", openKeyboardOnGameRequest);
             // Gesture configuration JSON
             if (gestureConfig != null && !gestureConfig.isEmpty()) {
                 data.put("gestureConfig", gestureConfig);
@@ -838,6 +945,7 @@ public class Container {
             data.put("externalDisplayMode", externalDisplayMode);
             data.put("externalDisplaySwap", externalDisplaySwap);
             data.put("useDRI3", useDRI3);
+            data.put("hdrEnabled", hdrEnabled);
             data.put("installPath", installPath);
             data.put("steamType", steamType);
             data.put("language", language);
@@ -870,6 +978,9 @@ public class Container {
             data.put("portraitMode", portraitMode);
             data.put("portraitBelowCutout", portraitBelowCutout);
 
+            // wine is the absent-key default, so wine container JSON stays as it was.
+            if (RUNTIME_WEBVIEW.equals(runtime)) data.put("runtime", runtime);
+
             if (!WineInfo.isMainWineVersion(wineVersion)) data.put("wineVersion", wineVersion);
             return FileUtils.writeString(getConfigFile(), data.toString());
         }
@@ -887,6 +998,9 @@ public class Container {
         for (Iterator<String> it = data.keys(); it.hasNext(); ) {
             String key = it.next();
             switch (key) {
+                case "runtime" :
+                    setRuntime(data.getString(key));
+                    break;
                 case "name" :
                     setName(data.getString(key));
                     break;
@@ -916,6 +1030,9 @@ public class Container {
                     break;
                 case "displayRendererMode" :
                     setDisplayRenderer(data.getString(key));
+                    break;
+                case "displayServer" :
+                    setDisplayServer(data.getString(key));
                     break;
                 case "xrRefreshRate" :
                     setXrRefreshRate(data.getInt(key));
@@ -949,6 +1066,12 @@ public class Container {
                     break;
                 case "launchBionicSteam" :
                     setLaunchBionicSteam(data.getBoolean(key));
+                    break;
+                case "enableAnticheat" :
+                    setEnableAnticheat(data.getBoolean(key));
+                    break;
+                case "anticheatUserSet" :
+                    setAnticheatUserSet(data.getBoolean(key));
                     break;
                 case "allowSteamUpdates" :
                     setAllowSteamUpdates(data.getBoolean(key));
@@ -1019,6 +1142,9 @@ public class Container {
                 case "pulseaudioLowLatency" :
                     setPulseaudioLowLatency(data.getBoolean(key));
                     break;
+                case "gnaudioLowLatency" :
+                    setGnaudioLowLatency(data.getBoolean(key));
+                    break;
                 case "micEnabled" :
                     setMicEnabled(data.getBoolean(key));
                     break;
@@ -1055,9 +1181,6 @@ public class Container {
                 case "fasterExternalLoading" :
                     setFasterExternalLoading(data.getBoolean(key));
                     break;
-                case "disableLibredirect" :
-                    setDisableLibredirect(data.getBoolean(key));
-                    break;
                 case "disableEpicOverlay" :
                     setDisableEpicOverlay(data.getBoolean(key));
                     break;
@@ -1069,6 +1192,9 @@ public class Container {
                     break;
                 case "shooterMode" :
                     setShooterMode(data.getBoolean(key));
+                    break;
+                case "openKeyboardOnGameRequest" :
+                    setOpenKeyboardOnGameRequest(data.getBoolean(key));
                     break;
                 case "gestureConfig" :
                     setGestureConfig(data.optString(key, ""));
@@ -1084,6 +1210,9 @@ public class Container {
                     break;
                 case "useDRI3" :
                     setUseDRI3(data.getBoolean(key));
+                    break;
+                case "hdrEnabled" :
+                    setHdrEnabled(data.getBoolean(key));
                     break;
                 case "fexcoreVersion" :
                     setFEXCoreVersion(data.getString(key));
@@ -1137,6 +1266,12 @@ public class Container {
             }
             data.remove("useLegacyRenderer");
 
+            // displayServer: introduced with the Gamescope display path; older
+            // containers default to the winlator X11 server.
+            if (!data.has("displayServer")) {
+                data.put("displayServer", DISPLAY_SERVER_X11);
+            }
+
             if (data.has("dxcomponents")) {
                 data.put("wincomponents", data.getString("dxcomponents"));
                 data.remove("dxcomponents");
@@ -1181,6 +1316,14 @@ public class Container {
                 }
 
                 result += (!result.isEmpty() ? "," : "")+wincomponent1[0]+"="+value;
+            }
+
+            Set<String> kept = new HashSet<>();
+            for (String[] wincomponent2 : wincomponents2) {
+                String key = wincomponent2[0];
+                if (REDIST_WINCOMPONENTS.contains(key) && kept.add(key)) {
+                    result += (!result.isEmpty() ? "," : "")+key+"="+wincomponent2[1];
+                }
             }
 
             data.put("wincomponents", result);
@@ -1267,6 +1410,29 @@ public class Container {
         this.suspendPolicy = normalizeSuspendPolicy(suspendPolicy);
     }
 
+    // hand-edited JSON ("WEBVIEW", " Wine ") must still route; unknown values default to wine.
+    public static String normalizeRuntime(String runtime) {
+        String normalized = (runtime == null) ? "" : runtime.trim().toLowerCase(Locale.ROOT);
+        switch (normalized) {
+            case RUNTIME_WEBVIEW:
+                return RUNTIME_WEBVIEW;
+            case RUNTIME_WINE:
+            default:
+                return RUNTIME_WINE;
+        }
+    }
+
+    public String getRuntime() {
+        return normalizeRuntime(runtime);
+    }
+
+    public void setRuntime(String runtime) {
+        this.runtime = normalizeRuntime(runtime);
+        // webview runtime <=> html5 variant; leaving webview reverts the variant to the default.
+        if (RUNTIME_WEBVIEW.equals(this.runtime)) containerVariant = CONTAINER_VARIANT_HTML5;
+        else if (CONTAINER_VARIANT_HTML5.equals(containerVariant)) containerVariant = DEFAULT_VARIANT;
+    }
+
     public boolean isPortraitMode() {
         return portraitMode;
     }
@@ -1341,6 +1507,14 @@ public class Container {
         this.shooterMode = shooterMode;
     }
 
+    public boolean isOpenKeyboardOnGameRequest() {
+        return openKeyboardOnGameRequest;
+    }
+
+    public void setOpenKeyboardOnGameRequest(boolean openKeyboardOnGameRequest) {
+        this.openKeyboardOnGameRequest = openKeyboardOnGameRequest;
+    }
+
     // Gesture configuration JSON
     public String getGestureConfig() {
         return gestureConfig != null ? gestureConfig : "";
@@ -1383,5 +1557,14 @@ public class Container {
 
     public void setUseDRI3(boolean useDRI3) {
         this.useDRI3 = useDRI3;
+    }
+
+    // Enable HDR output in a Gamescope session
+    public boolean isHdrEnabled() {
+        return hdrEnabled;
+    }
+
+    public void setHdrEnabled(boolean hdrEnabled) {
+        this.hdrEnabled = hdrEnabled;
     }
 }
