@@ -883,15 +883,25 @@ fun AppScreen(
         }
     }
 
-    // Render the content using the model
-    screenModel.Content(
-        libraryItem = libraryItem,
-        onClickPlay = onClickPlay,
-        onTestGraphics = onTestGraphics,
-        onPlayWithDiagnostics = onPlayWithDiagnostics,
-        onAiDebugRun = onAiDebugRun,
-        onBack = onBack,
-    )
+    // Keep all source-specific game actions while exposing optional Steam tools.
+    Box(Modifier.fillMaxSize()) {
+        screenModel.Content(
+            libraryItem = libraryItem,
+            onClickPlay = onClickPlay,
+            onTestGraphics = onTestGraphics,
+            onPlayWithDiagnostics = onPlayWithDiagnostics,
+            onAiDebugRun = onAiDebugRun,
+            onBack = onBack,
+        )
+        if (libraryItem.gameSource == app.gamenative.data.GameSource.STEAM) {
+            Box(Modifier.align(Alignment.TopEnd).statusBarsPadding().displayCutoutPadding().padding(16.dp)) {
+                androidx.compose.foundation.layout.Column(verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp)) {
+                    app.gamenative.ex.ui.ExFixesButton(libraryItem.gameId)
+                    app.gamenative.ex.ui.CleanFilesButton(libraryItem.gameId, libraryItem.name)
+                }
+            }
+        }
+    }
 }
 
 

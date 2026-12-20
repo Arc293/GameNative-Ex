@@ -83,10 +83,11 @@ static pthread_cond_t rumble_ka_cond;
 static pthread_mutex_t vjoy_close_mutex = PTHREAD_MUTEX_INITIALIZER;
 static size_t g_shm_map_size = 0;
 static int g_is_wine = 0;
+static char g_gamepad_base_path[PATH_MAX];
 
 static void build_gamepad_dir(char *out, size_t size)
 {
-    const char *base = getenv("EVSHIM_BASE_PATH");
+    const char *base = g_gamepad_base_path[0] ? g_gamepad_base_path : getenv("EVSHIM_BASE_PATH");
 
     // fallback
     if (!base || !*base) {
@@ -513,6 +514,38 @@ Java_com_winlator_winhandler_WinHandler_notifyStateChanged(JNIEnv *env, jclass c
     atomic_thread_fence(memory_order_seq_cst); // not sure if necessary
     atomic_fetch_add_explicit(&shm[idx]->seq, 1u, memory_order_release);
     syscall(SYS_futex, &shm[idx]->seq, FUTEX_WAKE, INT_MAX, NULL, NULL, 0);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_winlator_winhandler_WinHandler_configureGamepadSharedMemory(JNIEnv *env, jclass cls, jstring files_path)
+{
+    (void)cls;
+    if (files_path == NULL) return JNI_FALSE;
+
+    const char *path = (*env)->GetStringUTFChars(env, files_path, NULL);
+    if (path == NULL) return JNI_FALSE;
+    size_t length = strlen(path);
+    if (length == 0 || length >= sizeof(g_gamepad_base_path) || path[0] != '/') {
+        (*env)->ReleaseStringUTFChars(env, files_path, path);
+        return JNI_FALSE;
+    }
+
+    memcpy(g_gamepad_base_path, path, length + 1);
+    (*env)->ReleaseStringUTFChars(env, files_path, path);
+
+    // The library constructor runs before Android context is available. Remap its
+    // provisional path now that WinHandler can provide this app's private files dir.
+    for (int i = 0; i < MAX_GAMEPADS; i++) {
+        if (shm[i] != NULL && shm[i] != MAP_FAILED && g_shm_map_size > 0) {
+            munmap(shm[i], g_shm_map_size);
+        }
+        shm[i] = NULL;
+    }
+    setup_shm(MAX_GAMEPADS);
+    for (int i = 0; i < MAX_GAMEPADS; i++) {
+        if (shm[i] == NULL || shm[i] == MAP_FAILED) return JNI_FALSE;
+    }
+    return JNI_TRUE;
 }
 
 JNIEXPORT jint JNICALL

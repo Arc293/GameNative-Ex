@@ -24,6 +24,8 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.suspendCancellableCoroutine
 import org.json.JSONArray
+import app.gamenative.ex.ExIntegration
+import app.gamenative.ex.hubcap.HubcapDepot
 import org.json.JSONObject
 import timber.log.Timber
 import android.content.Context
@@ -37,14 +39,12 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import java.util.concurrent.CopyOnWriteArrayList
-import kotlin.concurrent.Volatile
 
 /**
  * Single entry point for ALL store game downloads in GameNative.
  *
  * Every real download pipeline runs in Rust inside `libgndownload.so`
- * (`app/src/main/cpp/gn-download/rust`); this service is the only Kotlin↔native boundary:
+ * (`app/src/main/cpp/gn-download/rust`); this service and ExManualDownloads bridge Kotlin to the native engine:
  *
  * - [downloadSteamApp] — Steam CDN depot downloads. JavaSteam stays the CM client: depot keys,
  *   manifest request codes and the CDN server list are resolved here through `SteamApps` /
@@ -60,7 +60,7 @@ object GameDownloadService {
 
     private const val TAG = "GameDownloadService"
 
-    private const val CDN_AUTH_TOKEN_TIMEOUT_MS = 30_000L
+    internal const val CDN_AUTH_TOKEN_TIMEOUT_MS = 30_000L
 
     /** Thrown when a native download run finishes with `success = false` (not a cancel). */
     class DownloadFailedException(message: String) : Exception(message)
@@ -118,12 +118,18 @@ object GameDownloadService {
         // ── 2. Resolve per-depot (gid, depot key, manifest request code) ────────
         val depotsJson = JSONArray()
         val resolvedDepotIds = mutableListOf<Int>()
+        val suppliedBundle = ExIntegration.pin(appId)
+        val suppliedDepots = suppliedBundle?.depots?.associateBy { it.depotId }
+        if (suppliedDepots != null) {
+            val missing = selectedDepots.filter { (id, depot) -> !depot.sharedInstall && id !in suppliedDepots }.keys
+            if (missing.isNotEmpty()) throw DownloadFailedException("Hubcap bundle is missing required depot(s): ${missing.sorted()}. Fetch complete manifests before retrying.")
+        }
         val resolutions = coroutineScope {
             selectedDepots.toSortedMap().map { (depotId, depot) ->
                 async {
                     resolveDepotForDownload(
                         steamApps, steamContent, appId, depotId, depot, branch, branchPassword,
-                        mode, installedGids, parentScope,
+                        mode, installedGids, parentScope, suppliedDepots?.get(depotId),
                     )
                 }
             }.awaitAll()
@@ -141,9 +147,13 @@ object GameDownloadService {
                     // as unsigned decimal strings so high-bit values survive JSON → Rust.
                     .put("manifest_id", java.lang.Long.toUnsignedString(resolved.gid))
                     .put("depot_key_hex", resolved.depotKeyHex)
-                    .put("manifest_request_code", java.lang.Long.toUnsignedString(resolved.requestCode)),
+                    .put("manifest_request_code", java.lang.Long.toUnsignedString(resolved.requestCode))
+                    .put("supplied_manifest_path", resolved.suppliedManifestPath),
             )
             resolvedDepotIds.add(resolved.depotId)
+        }
+        if (suppliedBundle != null && resolutions.any { it is DepotResolution.Unavailable }) {
+            throw DownloadFailedException("Required Hubcap depots could not be resolved; refresh the manifests before retrying")
         }
         if (depotsJson.length() == 0) {
             // Nothing to download AND at least one depot was confirmed current: the update has no
@@ -190,7 +200,8 @@ object GameDownloadService {
         // manifest's even when the old and new manifests agree on path, size and hash. Without this
         // list the update delta would trust a patched exe/dll, leave it on disk, and the cleanup
         // below would then delete the only copy of the original it could be restored from.
-        val patchedPaths = SteamUtils.drmPatchedPaths(installDir)
+        val patchedPaths = (SteamUtils.drmPatchedPaths(installDir) +
+            SteamService.instance?.let { ExIntegration.journal(it).modifiedPaths(appId.toString()) }.orEmpty()).distinct()
         if (patchedPaths.isNotEmpty()) {
             Timber.i("Steam download: ${patchedPaths.size} DRM-patched file(s) forced through revalidation")
         }
@@ -393,6 +404,7 @@ object GameDownloadService {
         // The handle owns a registry slot in native; release it exactly once no matter
         // how the run ends (success, failure, or cancellation).
         var handle = 0L
+        val nativeExited = kotlinx.coroutines.CompletableDeferred<Unit>()
         try {
             suspendCancellableCoroutine { cont ->
                 val completionListener = object : NativeSteamDownloadListener by listener {
@@ -403,6 +415,7 @@ object GameDownloadService {
                         depotsCompleted: Int,
                         depotsSkipped: Int,
                     ) {
+                        nativeExited.complete(Unit)
                         if (success) {
                             Timber.tag(TAG).i(
                                 "Steam download for app $appId complete: $bytesWritten bytes, " +
@@ -432,12 +445,16 @@ object GameDownloadService {
             }
         } finally {
             if (handle != 0L) {
+                if (!nativeExited.isCompleted) {
+                    NativeSteamDownload.cancel(handle)
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { nativeExited.await() }
+                }
                 NativeSteamDownload.release(handle)
             }
         }
     }
 
-    private suspend fun resolveCdnServers(
+    internal suspend fun resolveCdnServers(
         steamContent: SteamContent,
         parentScope: CoroutineScope,
     ): List<Server> {
@@ -454,7 +471,7 @@ object GameDownloadService {
         }
     }
 
-    private fun serversToJson(servers: List<Server>): JSONArray {
+    internal fun serversToJson(servers: List<Server>): JSONArray {
         val out = JSONArray()
         for (server in servers) {
             val host = server.host ?: continue
@@ -535,6 +552,7 @@ object GameDownloadService {
         val gid: Long,
         val depotKey: ByteArray,
         val requestCode: Long,
+        val suppliedManifestPath: String? = null,
     ) {
         val depotKeyHex: String get() = depotKey.toHex()
     }
@@ -550,7 +568,17 @@ object GameDownloadService {
         mode: SteamDownloadMode,
         installedGids: Map<Int, ULong>,
         parentScope: CoroutineScope,
+        suppliedDepot: HubcapDepot? = null,
     ): DepotResolution {
+        if (suppliedDepot != null) {
+            val gid = if (mode == SteamDownloadMode.VERIFY) installedGids[depotId]
+                ?: return DepotResolution.Unavailable(depotId, "No installed manifest; install the game first")
+            else suppliedDepot.manifestId.toULong()
+            require(suppliedDepot.depotKeyHex.matches(Regex("[0-9a-fA-F]{64}"))) { "Invalid depot key" }
+            val key = suppliedDepot.depotKeyHex.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+            return DepotResolution.Resolved(ResolvedDepot(depotId, gid.toLong(), key, 0L,
+                suppliedDepot.manifestPath.takeIf { gid.toString() == suppliedDepot.manifestId }))
+        }
         // VERIFY pins to the manifest the app recorded as installed — never PICS' current one, so
         // verifying repairs the build the user has instead of silently upgrading it. The request
         // code below is then issued for THAT gid; the depot key is per depot, not per manifest.
@@ -715,7 +743,7 @@ object GameDownloadService {
         null
     }
 
-    private fun ByteArray.toHex(): String {
+    internal fun ByteArray.toHex(): String {
         val digits = "0123456789abcdef"
         val out = StringBuilder(size * 2)
         for (b in this) {
@@ -790,60 +818,17 @@ object GameDownloadService {
         planJson, installDir, "", maxWorkers, processWorkers, isCancelled, listener,
     )
 
-    // ═════════════════════════════════════════════════════════════════════════
-    // Download queue (one active download across Steam/Epic/GOG/Amazon, queue-
-    // managed auto-pause/resume, wake-lock while transferring). Merged from the
-    // former GameDownloadService object.
-    // ═════════════════════════════════════════════════════════════════════════
+    internal val manual = ExManualDownloads(::fetchAppInfoLive, ::fetchManifestRequestCode)
 
-    data class DownloadEntry(
-        val gameSource: GameSource,
-        val gameId: String,
-        val downloadInfo: DownloadInfo?,
-        val dlcGameIds: List<Int>,
-        val installPath: String?,
-        val containerLanguage: String?,
-    )
-
-    @Volatile
-    private var currentDownloadingKey: String? = null
-    private val downloadQueue = CopyOnWriteArrayList<String>()
-    private val registeredDownloads = ConcurrentHashMap<String, DownloadEntry>()
-
-    /**
-     * Gate for native engine pipeline logs (throughput / fetch-window / cdn-probe / write-stall
-     * lines). Always on: these lines are the only way to diagnose a user's download after the
-     * fact, and every capture the app offers is logcat-based — the settings "Save logcat" tail
-     * (`logcat -d --pid=<app>`, so the native tags come along), the crash report, and the support
-     * bundle's unfiltered `logcat -v threadtime`. Steam emits them from Rust via android_log (tag
-     * GN_STEAM_DL); the flag travels in the plan JSON; Epic/GOG/Amazon forward their lines over
-     * JNI `onLog`, gated at the Timber call sites in their managers (INFO, because ReleaseTree
-     * drops Debug/Verbose).
-     */
     val SHOW_PIPELINE_LOGS = true
 
-    /**
-     * Serializes every queue state transition (pause-all + register, remove + resume).
-     * Without it, two concurrent registrations can each scan before either inserts and
-     * BOTH stay active, breaking the one-at-a-time contract.
-     */
-    private val queueLock = Any()
+    internal suspend fun <T> withManualSlot(
+        context: Context,
+        jobId: String,
+        block: suspend () -> T,
+    ): T =
+        ExDownloadQueue.withManualSlot(context, jobId, block)
 
-    /**
-     * Runs the deferred queue-resume store startups (DB / container / disk work — Epic
-     * even `runBlocking`s a Room query), so they never run on the caller's thread of
-     * unregister/remove (which can be the main thread) and never inside [queueLock].
-     */
-    private val queueScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-
-    private fun makeKey(gameSource: GameSource, gameId: String): String {
-        return "${gameSource.name}_$gameId"
-    }
-
-    /**
-     * Register a new download. This will auto-pause all other active downloads.
-     * Should only be called by Each Service once (4 callees)
-     */
     fun registerDownload(
         gameSource: GameSource,
         gameId: String,
@@ -851,178 +836,31 @@ object GameDownloadService {
         dlcGameIds: List<Int> = emptyList(),
         installPath: String? = null,
         containerLanguage: String? = null,
-    ) {
-        val key = makeKey(gameSource, gameId)
+    ) =
+        ExDownloadQueue.registerDownload(gameSource, gameId, downloadInfo, dlcGameIds, installPath, containerLanguage)
 
-        synchronized(queueLock) {
-            // Auto-pause all other active downloads. Skip entries whose transfer is
-            // already done and which are only syncing saves (post-install). Enqueued
-            // placeholders have no DownloadInfo yet — nothing to pause.
-            registeredDownloads.forEach { (existingKey, entry) ->
-                if (existingKey != key && currentDownloadingKey != key && entry.downloadInfo?.isPostInstallSyncing() != true) {
-                    Timber.i("[GameDownloadService] Auto-pausing ${entry.gameSource} download for ${entry.gameId}")
-                    entry.downloadInfo?.cancel(message = "Paused for new download")
-                }
-            }
-
-            // Register / Update the download hash map
-            registeredDownloads[key] = DownloadEntry(
-                gameSource = gameSource,
-                gameId = gameId,
-                downloadInfo = downloadInfo,
-                dlcGameIds = dlcGameIds,
-                installPath = installPath,
-                containerLanguage = containerLanguage
-            )
-
-            // Add to the queue if it is not there
-            if (!downloadQueue.contains(key)) {
-                downloadQueue.add(key)
-            }
-
-            // Always set current download key
-            currentDownloadingKey = key
-            Timber.i("[GameDownloadService] Registered $gameSource download for $gameId")
-        }
-    }
-
-    /**
-     * Enqueue a download WITHOUT starting it: registers a placeholder entry (no
-     * DownloadInfo yet) at the END of the queue so it survives as a pending item and
-     * is resumed by [resumeNextDownload] when the downloads ahead of it finish.
-     * Cancels nothing and never touches [currentDownloadingKey]. When the queue
-     * reaches the entry, the store's download entry point runs and its
-     * [registerDownload] call replaces the placeholder with the real DownloadInfo.
-     * Used by "Resume all" after an app kill, when the in-memory queue was lost.
-     */
     fun enqueueDownload(
         gameSource: GameSource,
         gameId: String,
         dlcGameIds: List<Int> = emptyList(),
         installPath: String? = null,
         containerLanguage: String? = null,
-    ) {
-        val key = makeKey(gameSource, gameId)
+    ) =
+        ExDownloadQueue.enqueueDownload(gameSource, gameId, dlcGameIds, installPath, containerLanguage)
 
-        synchronized(queueLock) {
-            if (registeredDownloads.containsKey(key)) {
-                return // already registered (queued or running) — keep the live entry
-            }
-            registeredDownloads[key] = DownloadEntry(
-                gameSource = gameSource,
-                gameId = gameId,
-                downloadInfo = null,
-                dlcGameIds = dlcGameIds,
-                installPath = installPath,
-                containerLanguage = containerLanguage
-            )
-            if (!downloadQueue.contains(key)) {
-                downloadQueue.add(key)
-            }
-            Timber.i("[GameDownloadService] Enqueued $gameSource download for $gameId")
-        }
-    }
+    suspend fun awaitDownloadSlot(context: Context, gameSource: GameSource, gameId: String, downloadInfo: DownloadInfo) =
+        ExDownloadQueue.awaitDownloadSlot(context, gameSource, gameId, downloadInfo)
 
-    /**
-     * Unregister a download when it completed.
-     * Should only be called by Each Service once (4 callees)
-     * Automatically resumes the next paused download if available.
-     */
-    fun unregisterDownload(context: Context, gameSource: GameSource, gameId: String) {
-        val key = makeKey(gameSource, gameId)
+    fun unregisterDownload(context: Context, gameSource: GameSource, gameId: String, downloadInfo: DownloadInfo? = null) =
+        ExDownloadQueue.unregisterDownload(context, gameSource, gameId, downloadInfo)
 
-        synchronized(queueLock) {
-            registeredDownloads.remove(key)
-            downloadQueue.remove(key)
-            Timber.i("[GameDownloadService] Unregistered $gameSource download for $gameId")
-        }
+    fun finishDownloadAttempt(context: Context, gameSource: GameSource, gameId: String, downloadInfo: DownloadInfo?) =
+        ExDownloadQueue.finishDownloadAttempt(context, gameSource, gameId, downloadInfo)
 
-        // Off the caller's thread and OUTSIDE queueLock: store startups do DB /
-        // container / disk work (Epic even `runBlocking`s a Room query), so running
-        // one here would ANR a main-thread caller and stall every other queue call.
-        queueScope.launch { resumeNextDownload(context.applicationContext) }
-    }
+    fun removeDownload(context: Context, gameSource: GameSource, gameId: String) =
+        ExDownloadQueue.removeDownload(context, gameSource, gameId)
 
-    /**
-     * Remove download when pressing delete button
-     * Should only be called by Each Service once (4 callees)
-     */
-    fun removeDownload(context: Context, gameSource: GameSource, gameId: String) {
-        val key = makeKey(gameSource, gameId)
-        var shouldResume = false
+    fun isPaused(gameSource: GameSource, gameId: String): Boolean =
+        ExDownloadQueue.isPaused(gameSource, gameId)
 
-        synchronized(queueLock) {
-            // If currentEntry is downloading, cancel it, and resume
-            if (currentDownloadingKey == key) {
-                val currentEntry = registeredDownloads[currentDownloadingKey]
-                currentEntry?.downloadInfo?.cancel()
-                shouldResume = true
-            }
-
-            registeredDownloads.remove(key)
-            downloadQueue.remove(key)
-            Timber.i("[GameDownloadService] Removed $gameSource download for $gameId")
-        }
-
-        // Same threading rule as unregisterDownload: never on the caller, never in-lock.
-        if (shouldResume) {
-            queueScope.launch { resumeNextDownload(context.applicationContext) }
-        }
-    }
-
-    /**
-     * Resume next pending download. The claim (queue head -> current) is atomic under
-     * [queueLock]; the store startup itself runs unlocked on the caller's coroutine.
-     */
-    private fun resumeNextDownload(context: Context) {
-        // The queue relaunches with the bare application context, which follows the OS locale;
-        // wrap it so store managers resolve status strings in the app's configured language.
-        val context = LocaleHelper.applyLanguage(context, app.gamenative.PrefManager.appLanguage)
-        val nextEntry: DownloadEntry?
-        synchronized(queueLock) {
-            val nextKey = downloadQueue.firstOrNull()
-            nextEntry = nextKey?.let { registeredDownloads[it] }
-            if (nextEntry != null) {
-                currentDownloadingKey = nextKey
-            }
-        }
-
-        if (nextEntry != null) {
-            Timber.i("[GameDownloadService] Resuming ${nextEntry.gameSource} download for ${nextEntry.gameId}")
-            when (nextEntry.gameSource) {
-                // Resuming a queued entry: the download RECORD remembers the mode the entry was
-                // started with (UPDATE/VERIFY), so a queued verify does not come back as an update.
-                GameSource.STEAM -> SteamService.downloadApp(
-                    appId = nextEntry.gameId.toInt(),
-                    mode = SteamService.resumeModeFor(nextEntry.gameId.toInt()),
-                )
-                GameSource.AMAZON -> AmazonService.downloadGame(
-                    context = context,
-                    productId = nextEntry.gameId,
-                    installPath = nextEntry.installPath!!
-                )
-                GameSource.GOG -> GOGService.downloadGame(
-                    context = context,
-                    gameId = nextEntry.gameId,
-                    installPath = nextEntry.installPath!!,
-                    containerLanguage = nextEntry.containerLanguage!!
-                )
-                GameSource.EPIC -> EpicService.downloadGame(
-                    context = context,
-                    appId = nextEntry.gameId.toInt(),
-                    dlcGameIds = nextEntry.dlcGameIds,
-                    installPath = nextEntry.installPath!!,
-                    containerLanguage = nextEntry.containerLanguage!!
-                )
-                // Do Nothing for Custom Game
-                GameSource.CUSTOM_GAME -> {}
-            }
-        }
-    }
-
-
-    fun isPaused(gameSource: GameSource, gameId: String) : Boolean {
-        val key = makeKey(gameSource, gameId)
-        return registeredDownloads.contains(key) && currentDownloadingKey != key
-    }
 }

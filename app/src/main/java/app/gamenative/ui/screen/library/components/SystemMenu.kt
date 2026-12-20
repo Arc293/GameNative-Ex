@@ -580,6 +580,15 @@ fun SystemMenu(
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         SystemMenuItem(
+                            text = "Ex catalog & tools",
+                            icon = Icons.Default.Download,
+                            onClick = {
+                                onNavigateRoute(PluviaScreen.ExFeatures.route)
+                                onDismiss()
+                            },
+                        )
+
+                        SystemMenuItem(
                             text = stringResource(R.string.settings_text),
                             icon = Icons.Default.Settings,
                             onClick = {

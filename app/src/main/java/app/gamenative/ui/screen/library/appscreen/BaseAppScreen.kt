@@ -593,7 +593,7 @@ abstract class BaseAppScreen {
         val gameId = getGameId(libraryItem)
         val gameSource = getGameSource(libraryItem).name
         val gameName = getGameName(context, libraryItem)
-        val uri = "gamenative://run?appid=$gameId&gamesource=$gameSource"
+        val uri = "gamenative-ex://run?appid=$gameId&gamesource=$gameSource"
         val labelText = context.getString(R.string.app_name) + " $gameName"
         val clipboardManager = LocalClipboard.current
         val scope = rememberCoroutineScope()

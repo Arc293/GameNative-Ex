@@ -91,6 +91,7 @@ class PluviaApp : SplitCompatApplication() {
         // Initialize GOGConstants
         app.gamenative.service.gog.GOGConstants.init(this)
 
+        app.gamenative.ex.ExIntegration.initialize(this)
         DownloadService.populateDownloadService(this)
 
         migrateGogAmazonPaths()

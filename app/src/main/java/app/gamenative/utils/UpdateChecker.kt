@@ -28,6 +28,9 @@ object UpdateChecker {
         .build()
 
     suspend fun checkForUpdate(context: Context): UpdateInfo? = withContext(Dispatchers.IO) {
+        // Upstream APKs have a different package/signature. A fork release feed must be
+        // configured before offering binary updates to this separate application.
+        if (BuildConfig.APPLICATION_ID != "app.gamenative") return@withContext null
         try {
             val url = "${Constants.Misc.UPDATE_CHECK_URL}?versionCode=${BuildConfig.VERSION_CODE}&versionName=${BuildConfig.VERSION_NAME}"
             val request = Request.Builder()

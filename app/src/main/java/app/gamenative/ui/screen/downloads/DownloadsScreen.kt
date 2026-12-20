@@ -109,6 +109,10 @@ private enum class DownloadsSection(
         titleResId = R.string.downloads_section_title,
         icon = Icons.Default.Download,
     ),
+    CleanFiles(
+        titleResId = R.string.clean_files_title,
+        icon = Icons.Default.Download,
+    ),
 }
 
 @Composable
@@ -258,6 +262,8 @@ fun HomeDownloadsScreen(
                                 .fillMaxSize()
                                 .padding(20.dp),
                         )
+
+                        DownloadsSection.CleanFiles -> app.gamenative.ex.ui.CleanJobsContent(Modifier.fillMaxSize().padding(20.dp))
 
                         DownloadsSection.Storage -> ContainerStorageManagerContent(
                             state = storageManagerState,

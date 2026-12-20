@@ -115,7 +115,8 @@ class LibraryViewModel @Inject constructor(
 
     private val onPreferredCopyChanged: (AndroidEvent.PreferredCopyChanged) -> Unit = { event ->
         viewModelScope.launch(Dispatchers.IO) {
-            val updated = steamAppDao.findApp(event.appId) ?: return@launch
+            val base = steamAppDao.findApp(event.appId) ?: return@launch
+            val updated = exLibrary.refresh(event.appId, base)
             if (appList.any { it.id == updated.id }) {
                 appList = appList.map { if (it.id == updated.id) updated else it }
                 onFilterApps(paginationCurrentPage)
@@ -161,6 +162,7 @@ class LibraryViewModel @Inject constructor(
 
     // Complete and unfiltered app list
     private var appList: List<SteamApp> = emptyList()
+    private val exLibrary = app.gamenative.ex.ExLibrary(context, steamAppDao)
     private var gogGameList: List<GOGGame> = emptyList()
     private var epicGameList: List<EpicGame> = emptyList()
     private var amazonGameList: List<AmazonGame> = emptyList()
@@ -258,7 +260,7 @@ class LibraryViewModel @Inject constructor(
                 .map { it.appInfoSortType.contains(AppFilter.EXPIRED) }
                 .distinctUntilChanged()
                 .flatMapLatest { includeExpired ->
-                    steamAppDao.getAllOwnedApps(includeExpired = includeExpired)
+                    exLibrary.apps(includeExpired)
                 }
                 .collect { apps ->
                     Timber.tag("LibraryViewModel").d("Collecting ${apps.size} apps")
@@ -795,6 +797,7 @@ class LibraryViewModel @Inject constructor(
             val steamOwnerTypeFiltered: List<SteamApp> = appList
                 .asSequence()
                 .filter { item ->
+                    if (item.id in exLibrary.hubcapRegisteredAppIds) return@filter true
                     SteamService.familyMembers.ifEmpty {
                         // Handle the case where userSteamId might be null
                         SteamService.userSteamId?.let { steamId ->
@@ -814,7 +817,7 @@ class LibraryViewModel @Inject constructor(
                     inTypeBucket || inVrBucket
                 }
                 .filter { item ->
-                    if (currentState.appInfoSortType.contains(AppFilter.SHARED)) {
+                    if (item.id in exLibrary.hubcapRegisteredAppIds || currentState.appInfoSortType.contains(AppFilter.SHARED)) {
                         true
                     } else {
                         item.ownerAccountId.contains(PrefManager.steamUserAccountId) || PrefManager.steamUserAccountId == 0
@@ -925,7 +928,7 @@ class LibraryViewModel @Inject constructor(
                     "public"
                 }
                 // base-game size: ownedDlc=emptyMap excludes DLC depots
-                val licensedDepots = licensedDepotMap[item.id]
+                val licensedDepots = if (item.id in exLibrary.hubcapSourceAppIds) null else licensedDepotMap[item.id]
                 val resolved = SteamService.resolveDownloadableDepots(item.depots, "", emptyMap(), licensedDepots)
                 val totalSizeBytes = resolved.values.sumOf { depot ->
                     depot.manifests[installedBranch]?.size ?: depot.manifests.values.firstOrNull()?.size ?: 0L
@@ -944,7 +947,7 @@ class LibraryViewModel @Inject constructor(
                         capsuleImageUrl = item.getCapsuleUrl(),
                         headerImageUrl = item.headerUrl,
                         heroImageUrl = item.getHeroUrl(),
-                        isShared = (PrefManager.steamUserAccountId != 0 && !item.ownerAccountId.contains(PrefManager.steamUserAccountId)),
+                        isShared = (item.id !in exLibrary.hubcapRegisteredAppIds && PrefManager.steamUserAccountId != 0 && !item.ownerAccountId.contains(PrefManager.steamUserAccountId)),
                         sizeBytes = totalSizeBytes,
                     ),
                     isInstalled = isInstalled,

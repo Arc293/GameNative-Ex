@@ -173,6 +173,7 @@ public class WinHandler {
     }
 
     private static native void notifyStateChanged(int playerIndex);
+    private static native boolean configureGamepadSharedMemory(String filesPath);
     public static native int waitForRumble(int idx, int lastSeq);
     public static native void rumbleTeardown(int idx);
 
@@ -798,6 +799,9 @@ public class WinHandler {
         try {
             this.localhost = InetAddress.getLocalHost();
             Context context = activity.getApplicationContext();
+            if (!configureGamepadSharedMemory(context.getFilesDir().getAbsolutePath())) {
+                throw new IOException("Failed to map controller shared memory in the app files directory");
+            }
             File gamepadShmDir = new File(
                     context.getFilesDir(),
                     "gamepad_shm"

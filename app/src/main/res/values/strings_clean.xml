@@ -1,0 +1,4 @@
+<resources>
+    <string name="clean_files_title">Clean files</string>
+    <string name="clean_files_explanation">Download selected Steam depots as standalone files. This does not register a library game, import files or apply fixes. Choose the source, branch, depots and destination before downloading.</string>
+</resources>

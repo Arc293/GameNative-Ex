@@ -1,6 +1,7 @@
 package app.gamenative.utils
 
 import app.gamenative.PrefManager
+import app.gamenative.service.download.DownloadWorkerBudget
 
 class DownloadSpeedConfig {
     val cpuCores: Int
@@ -8,19 +9,15 @@ class DownloadSpeedConfig {
 
     /**
      * Process-pool size (inflate/decrypt/hash/write workers) — the ONLY core-scaled knob.
-     * Ratios borrowed from Bannerlator's DownloadSpeedConfig.
+     * Ratios borrowed from Bannerlator's DownloadSpeedConfig, divided among configured game slots.
+     * Each game retains at least one processing worker.
      */
     val maxDecompress: Int
-        get() = when (PrefManager.downloadSpeed) {
-            8 -> (cpuCores * 0.2).toInt().coerceAtLeast(1)
-            16 -> (cpuCores * 0.4).toInt().coerceAtLeast(1)
-            24 -> (cpuCores * 0.5).toInt().coerceAtLeast(1)
-            32 -> (cpuCores * 0.8).toInt().coerceAtLeast(1)
-            else -> 1
-        }
+        get() = DownloadWorkerBudget.processing(PrefManager.downloadSpeed, cpuCores, PrefManager.concurrentGameDownloads)
 
     /**
-     * Network parallelism = the max number of concurrent in-flight requests the tier permits.
+     * Network parallelism = this game's share of the selected tier's in-flight request budget.
+     * Shares use the configured game concurrency, so a second engine cannot double the budget.
      * In the native (Rust) engines this is the adaptive-window CEILING: the engine bootstraps at
      * 8 and ramps toward it ONLY while measured throughput keeps rising and errors/timeouts stay
      * low, clamped to distinct-CDN-hosts x per-host-cap (8); a weak/thin connection settles far
@@ -39,11 +36,5 @@ class DownloadSpeedConfig {
      * over-parking was, and the engine's latency-congestion shrink now handles that.
      */
     val maxDownloads: Int
-        get() = when (PrefManager.downloadSpeed) {
-            8 -> 6
-            16 -> 16
-            24 -> 32
-            32 -> 128
-            else -> 6
-        }
+        get() = DownloadWorkerBudget.network(PrefManager.downloadSpeed, PrefManager.concurrentGameDownloads)
 }

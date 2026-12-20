@@ -790,7 +790,16 @@ class DownloadsViewModel @Inject constructor(
         recentFailureMessages.remove(key)
 
         viewModelScope.launch(Dispatchers.IO) {
-            cancelOnStore(appId, gameSource, gameName)
+            try {
+                cancelOnStore(appId, gameSource, gameName)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                pendingCancelledDownloads.remove(key)
+                recentFailureMessages[key] = error.message ?: "Could not remove download"
+                app.gamenative.ui.util.SnackbarManager.show(error.message ?: "Could not remove download")
+                scheduleRefreshDownloads()
+            }
         }
     }
 
@@ -799,11 +808,11 @@ class DownloadsViewModel @Inject constructor(
         when (gameSource) {
             GameSource.STEAM -> {
                 val id = appId.toIntOrNull() ?: return
-                SteamService.getAppDownloadInfo(id)?.cancel()
+                // deleteApp must still see the live attempt to await its writer shutdown.
+                check(SteamService.deleteApp(id)) { "Game files are busy; wait for the download or fix to stop and try again" }
                 // A queued (auto-paused) entry has no live job left to remove it —
                 // drop it explicitly (no-op when the job's completion already did).
                 SteamService.removeDownloadJob(id)
-                SteamService.deleteApp(id)
                 PluviaApp.events.emit(AndroidEvent.LibraryInstallStatusChanged(id, GameSource.STEAM))
                 scheduleRefreshDownloads()
             }

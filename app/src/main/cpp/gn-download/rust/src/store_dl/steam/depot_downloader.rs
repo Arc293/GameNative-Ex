@@ -39,7 +39,13 @@ pub struct ResolvedDepotSpec {
     pub manifest_id: u64,
     pub depot_key: Vec<u8>,
     pub manifest_request_code: u64,
+    /// Explicit provider input; never an installed-depot marker.
+    pub supplied_manifest_path: Option<String>,
 }
+
+#[path = "ex/manifest.rs"]
+mod ex_manifest;
+use ex_manifest::supplied_manifest;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct DepotDownloadProgress {
@@ -386,6 +392,30 @@ pub fn download_resolved_depots_with_cancel_progress(
     log: Option<crate::store_dl::steam::depot_writer::DepotLogCallback<'_>>,
     verify_status: Option<crate::store_dl::steam::depot_writer::DepotStatusCallback<'_>>,
 ) -> DepotDownloadResult {
+    download_resolved_depots_with_filename_policy(install_dir, depots, servers, ca_bundle_path,
+        fresh, untrusted_paths, max_workers, max_process_workers, cancel, on_progress,
+        code_refresher, auth_token_refresher, log, verify_status,
+        crate::store_dl::steam::depot_writer::FilenamePolicy::Windows)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn download_resolved_depots_with_filename_policy(
+    install_dir: &str,
+    depots: &[ResolvedDepotSpec],
+    servers: &[CContentServerDirectoryServerInfo],
+    ca_bundle_path: &str,
+    fresh: bool,
+    untrusted_paths: &[String],
+    max_workers: u32,
+    max_process_workers: u32,
+    cancel: Option<&AtomicBool>,
+    on_progress: Option<DepotProgressCallback<'_>>,
+    code_refresher: Option<ManifestCodeRefresher<'_>>,
+    auth_token_refresher: Option<&CdnAuthTokenRefresher>,
+    log: Option<crate::store_dl::steam::depot_writer::DepotLogCallback<'_>>,
+    verify_status: Option<crate::store_dl::steam::depot_writer::DepotStatusCallback<'_>>,
+    filename_policy: crate::store_dl::steam::depot_writer::FilenamePolicy,
+) -> DepotDownloadResult {
     if let Err(error) = validate_resolved_download_inputs(install_dir, depots, servers) {
         return error;
     }
@@ -396,6 +426,11 @@ pub fn download_resolved_depots_with_cancel_progress(
 
     if let Err(error) = fs::create_dir_all(install_dir) {
         return DepotDownloadResult::fail(format!("download: mkdir install dir: {error}"));
+    }
+    if filename_policy == crate::store_dl::steam::depot_writer::FilenamePolicy::Exact {
+        if let Err(error) = crate::store_dl::steam::depot_writer::validate_exact_metadata(install_dir) {
+            return DepotDownloadResult::fail(error);
+        }
     }
     let config_dir = config_dir_path(install_dir);
     if let Err(error) = fs::create_dir_all(&config_dir) {
@@ -428,8 +463,7 @@ pub fn download_resolved_depots_with_cancel_progress(
             depot_id: depot.depot_id,
             manifest_id: depot.manifest_id,
         };
-        if decide_depot_resume(fresh, &cfg, spec) == DepotResumeDecision::SkipInstalled
-        {
+        if decide_depot_resume(fresh, &cfg, spec) == DepotResumeDecision::SkipInstalled {
             result.depots_skipped += 1;
             depots_done += 1;
             continue;
@@ -461,9 +495,21 @@ pub fn download_resolved_depots_with_cancel_progress(
         // needs no fetch and no manifest request code — the manifest is on disk, so a verify works
         // with no network at all.
         let installed_now = cfg.has_completed(depot.depot_id, depot.manifest_id);
-        let local = installed_now
+        let mut local = installed_now
             .then(|| cfg.completed_manifest_path(depot.depot_id, depot.manifest_id))
             .and_then(|path| usable(&path));
+        if local.is_none() {
+            match supplied_manifest(depot) {
+                Ok(Some((raw, parsed))) => {
+                    if !write_manifest_cache(&target_path, &raw) {
+                        return DepotDownloadResult::fail("could not stage supplied manifest");
+                    }
+                    local = Some((raw, parsed));
+                }
+                Ok(None) => {}
+                Err(reason) => return DepotDownloadResult::fail(reason),
+            }
+        }
         let (_, mut manifest) = match local {
             Some(pair) => pair,
             None => {
@@ -471,8 +517,8 @@ pub fn download_resolved_depots_with_cancel_progress(
                     return DepotDownloadResult::fail("cancelled");
                 }
                 // Prefer a code obtained now; the pre-resolved one may have expired.
-                let refreshed_code = code_refresher
-                    .and_then(|refresh| refresh(depot.depot_id, depot.manifest_id));
+                let refreshed_code =
+                    code_refresher.and_then(|refresh| refresh(depot.depot_id, depot.manifest_id));
                 let request_code = refreshed_code.unwrap_or(depot.manifest_request_code);
                 // Status-aware retry (JavaSteam parity): 404 permanent, 401/403 retried
                 // once per host with a fresh CDN auth token, 5xx/network rotated across
@@ -520,7 +566,12 @@ pub fn download_resolved_depots_with_cancel_progress(
                 depot.depot_id
             ));
         }
-        crate::store_dl::steam::depot_writer::normalize_manifest_case_paths(&mut manifest);
+        filename_policy.normalize(&mut manifest);
+        if filename_policy == crate::store_dl::steam::depot_writer::FilenamePolicy::Exact {
+            if let Err(error) = crate::store_dl::steam::depot_writer::preflight_exact_destination(&manifest, install_dir) {
+                return DepotDownloadResult::fail(error);
+            }
+        }
         resolved.push((depot, manifest));
     }
 
@@ -533,7 +584,8 @@ pub fn download_resolved_depots_with_cancel_progress(
     // congestion-guarded — a probe that raced saturated download traffic is discarded, not
     // cached/published). The pool grows at depot boundaries only (extended_servers below):
     // an in-flight depot's futures borrow a fixed server slice.
-    let probe_hints = crate::store_dl::steam::cdn_probe::seed_from_cache(install_dir, &usable_servers);
+    let probe_hints =
+        crate::store_dl::steam::cdn_probe::seed_from_cache(install_dir, &usable_servers);
     let probe_manifests: Vec<&ContentManifest> = resolved.iter().map(|(_, m)| m).collect();
     // Sampled BEFORE the depot loop so `resolved` can move into the loop (owned String).
     let probe_url_path = crate::store_dl::steam::cdn_probe::sample_url_for_probe(&probe_manifests);
@@ -547,7 +599,9 @@ pub fn download_resolved_depots_with_cancel_progress(
     for (depot, manifest) in &resolved {
         resolved_ids.insert(depot.depot_id);
         for file in &manifest.files {
-            protected.insert(crate::store_dl::steam::depot_writer::folded_entry_key(&file.filename));
+            protected.insert(crate::store_dl::steam::depot_writer::folded_entry_key(
+                &file.filename,
+            ));
         }
     }
     // A depot `completed/` records but this run does not resolve cannot be enumerated — its
@@ -594,7 +648,8 @@ cannot be enumerated for ownership",
         // installed one (a verify), or a previous run for this depot was interrupted — in which case
         // the tree may hold part of a build that is neither the completed nor the requested one, and
         // a file that run half-rewrote could look unchanged to the delta. Walk those in full.
-        let previous = if previous_manifest_id == 0
+        let previous = if filename_policy == crate::store_dl::steam::depot_writer::FilenamePolicy::Exact
+            || previous_manifest_id == 0
             || previous_manifest_id == depot.manifest_id
             || interrupted
         {
@@ -613,14 +668,14 @@ interrupted — full walk"
         // Files this run must NOT touch: the previous build's manifest proves their bytes already
         // match — minus the ones the app patched (see `trusted_files`).
         let trusted = trusted_files(previous.as_ref(), &manifest, untrusted_paths);
-        let trusted_chunks = trusted_chunks(previous.as_ref(), &manifest, untrusted_paths, &trusted);
+        let trusted_chunks =
+            trusted_chunks(previous.as_ref(), &manifest, untrusted_paths, &trusted);
         // Only a run with patched files can lose a trusted file, and only then is it worth diffing
         // again just to report how many (the diff itself is the expensive part of this block).
         if !untrusted_paths.is_empty() {
             if let (Some(log), Some(previous)) = (log, previous.as_ref()) {
-                let unchanged = crate::store_dl::steam::depot_writer::unchanged_files(
-                    previous, &manifest,
-                );
+                let unchanged =
+                    crate::store_dl::steam::depot_writer::unchanged_files(previous, &manifest);
                 if unchanged.len() > trusted.len() {
                     log(&format!(
                         "depot-delta depot={depot_id} patched={} of {} unchanged files \
@@ -681,14 +736,8 @@ chunks_trusted={}",
                 );
             }
             if let Some(on_progress) = on_progress {
-                let progress = map_write_progress(
-                    depot_id,
-                    depots_done,
-                    depots_total,
-                    done,
-                    total,
-                    verifying,
-                );
+                let progress =
+                    map_write_progress(depot_id, depots_done, depots_total, done, total, verifying);
                 on_progress(&progress);
             }
         };
@@ -713,6 +762,7 @@ chunks_trusted={}",
             &depot_servers,
             install_dir,
             DepotWriteOptions {
+                filename_policy,
                 max_workers,
                 max_process_workers,
                 cancel,
@@ -743,19 +793,29 @@ chunks_trusted={}",
         // succeeded, so a failed or cancelled run never destroys data. The previous manifest is
         // taken from the local cache (written when it was downloaded) — no extra network round
         // trip, and when it is not cached the sweep is skipped with a log line rather than failing.
-        match previous.as_ref().filter(|_| unenumerable_installed.is_empty()) {
+        match previous
+            .as_ref()
+            .filter(|_| unenumerable_installed.is_empty())
+        {
             Some(previous) => {
-                let removed = crate::store_dl::steam::depot_writer::removed_files(previous, &manifest);
+                let removed =
+                    crate::store_dl::steam::depot_writer::removed_files(previous, &manifest);
                 // Directories this build still declares: the sweep may empty them but must not
                 // remove them (see `prune_removed_files`).
                 let retained_dirs: HashSet<String> = manifest
                     .files
                     .iter()
                     .filter(|file| (file.flags & DEPOT_FILE_FLAG_DIRECTORY) != 0)
-                    .map(|file| crate::store_dl::steam::depot_writer::folded_entry_key(&file.filename))
+                    .map(|file| {
+                        crate::store_dl::steam::depot_writer::folded_entry_key(&file.filename)
+                    })
                     .collect();
                 let stats = crate::store_dl::steam::depot_writer::prune_removed_files(
-                    install_dir, &removed, &protected, &retained_dirs, log,
+                    install_dir,
+                    &removed,
+                    &protected,
+                    &retained_dirs,
+                    log,
                 );
                 if let Some(log) = log {
                     log(&stats.line(depot_id));
@@ -908,7 +968,9 @@ fn write_manifest_cache(path: &Path, raw_manifest: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store_dl::steam::content_manifest::{END_OF_MANIFEST_MAGIC, METADATA_MAGIC, PAYLOAD_MAGIC};
+    use crate::store_dl::steam::content_manifest::{
+        END_OF_MANIFEST_MAGIC, METADATA_MAGIC, PAYLOAD_MAGIC,
+    };
     use crate::store_dl::steam::proto_wire::Writer;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1048,6 +1110,8 @@ mod tests {
         );
     }
 
+    include!("ex/downloader_tests.rs");
+
     #[test]
     fn resolved_download_uses_the_installed_manifest_without_a_fetch() {
         let dir = temp_dir("resolved_download_installed_manifest");
@@ -1070,6 +1134,7 @@ mod tests {
                 manifest_id: 555,
                 depot_key: vec![1u8; 32],
                 manifest_request_code: 0,
+                supplied_manifest_path: None,
             }],
             &[CContentServerDirectoryServerInfo {
                 host: "cdn.example".into(),
@@ -1107,6 +1172,7 @@ mod tests {
                 manifest_id: 555,
                 depot_key: vec![1u8; 32],
                 manifest_request_code: 0,
+                supplied_manifest_path: None,
             }],
             &[CContentServerDirectoryServerInfo {
                 host: "cdn.example".into(),
@@ -1162,7 +1228,10 @@ mod tests {
         manifest.files[0].chunks = vec![chunk(0, 7), chunk(5, 9)];
 
         let whole = trusted_files(Some(&previous), &manifest, &[]);
-        assert!(whole.is_empty(), "the file changed, so it is not trusted as a whole");
+        assert!(
+            whole.is_empty(),
+            "the file changed, so it is not trusted as a whole"
+        );
         assert_eq!(
             trusted_chunks(Some(&previous), &manifest, &[], &whole),
             vec![(0u32, 0u32)],
@@ -1172,8 +1241,10 @@ mod tests {
         let patched = ["GAME\\game.exe".to_string()];
         assert!(trusted_chunks(Some(&previous), &manifest, &patched, &whole).is_empty());
 
-        assert!(trusted_chunks(Some(&previous), &manifest, &[], &[0]).is_empty(),
-            "a file trusted as a whole contributes no chunks");
+        assert!(
+            trusted_chunks(Some(&previous), &manifest, &[], &[0]).is_empty(),
+            "a file trusted as a whole contributes no chunks"
+        );
         assert!(trusted_chunks(None, &manifest, &[], &[]).is_empty());
     }
 
@@ -1242,6 +1313,7 @@ mod tests {
             manifest_id,
             depot_key: vec![1u8; 32],
             manifest_request_code: 0,
+            supplied_manifest_path: None,
         };
 
         // Neither is usable, so neither is diffed against: the run fetches instead (and fails here,
@@ -1279,8 +1351,14 @@ mod tests {
         );
         // The unusable files stay where they are: the next successful run promotes a good manifest
         // over them, and until then the record must not be silently dropped.
-        assert_eq!(DepotConfigStore::load(&config_dir).installed_manifest(100), 999);
-        assert_eq!(DepotConfigStore::load(&config_dir).installed_manifest(200), 555);
+        assert_eq!(
+            DepotConfigStore::load(&config_dir).installed_manifest(100),
+            999
+        );
+        assert_eq!(
+            DepotConfigStore::load(&config_dir).installed_manifest(200),
+            555
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -590,12 +590,20 @@ class MainViewModel @Inject constructor(
     }
 
     fun launchApp(context: Context, appId: String) {
+        val setupGameId = if (ContainerUtils.extractGameSourceFromContainerId(appId) == GameSource.STEAM)
+            ContainerUtils.extractGameIdFromContainerId(appId) else null
+        if (setupGameId != null && !app.gamenative.ex.tools.GameRuntimeLeases.beginLaunch(setupGameId)) {
+            viewModelScope.launch {
+                setShowBootingSplash(false)
+                app.gamenative.ui.util.SnackbarManager.show("Game files are busy; finish the download, fix or restore first")
+            }
+            return
+        }
         gameSessionStartTime = System.currentTimeMillis()
         gameWindowSeen = false
         gamePlayedThisSession = true
         PrefManager.hasAttemptedGameLaunch = true
-        // Show booting splash before launching the app
-        viewModelScope.launch {
+        suspend fun launchPrepared(): Boolean {
             _state.value.takeIf { !it.debugRun && !it.bootToContainer && !it.testGraphics && !it.diagnostics }?.let {
                 withContext(Dispatchers.IO) { SupportAppliedRun.pending(context, appId) }?.let { pending ->
                     DebugRunParamsHolder.set(appId, pending.run)
@@ -658,17 +666,21 @@ class MainViewModel @Inject constructor(
             val apiJob = viewModelScope.async(Dispatchers.IO) {
                 val container = ContainerUtils.getOrCreateContainer(context, appId)
                 val gameSource = ContainerUtils.extractGameSourceFromContainerId(appId)
+                val gameId = ContainerUtils.extractGameIdFromContainerId(appId)
                 if (gameSource == GameSource.STEAM) {
-                    if (container.isLaunchRealSteam() || container.isLaunchBionicSteam()) {
-                        SteamUtils.restoreSteamApi(context, appId)
-                    } else {
-                        val offline = _offline.value
-                        if (container.isUseLegacyDRM) {
-                            SteamUtils.replaceSteamApi(context, appId, offline)
+                    val ready = app.gamenative.ex.prepareLaunch(context, gameId) {
+                        if (container.isLaunchRealSteam() || container.isLaunchBionicSteam()) {
+                            SteamUtils.restoreSteamApi(context, appId)
                         } else {
-                            SteamUtils.replaceSteamclientDll(context, appId, offline)
+                            val offline = _offline.value
+                            if (container.isUseLegacyDRM) {
+                                SteamUtils.replaceSteamApi(context, appId, offline)
+                            } else {
+                                SteamUtils.replaceSteamclientDll(context, appId, offline)
+                            }
                         }
                     }
+                    if (!ready) return@async null
                 }
                 container
             }
@@ -676,7 +688,11 @@ class MainViewModel @Inject constructor(
             // Small delay to ensure the splash screen is visible before proceeding
             delay(100)
 
-            val container = apiJob.await()
+            val container = apiJob.await() ?: run {
+                setShowBootingSplash(false)
+                app.gamenative.ui.util.SnackbarManager.show("Game files became busy; retry after the current operation")
+                return false
+            }
             if (container.isLaunchHeadlessSteam && !bootAwaitingGameWindow) {
                 bootAwaitingGameWindow = true
                 startBootGameExitWatch(context, appId)
@@ -693,6 +709,23 @@ class MainViewModel @Inject constructor(
                 app.gamenative.ui.screen.xr.ImmersiveXrActivity.start(context, appId, _offline.value)
             } else {
                 _uiEvent.send(MainUiEvent.LaunchApp)
+            }
+            return true
+        }
+
+        // Show booting splash before launching the app
+        viewModelScope.launch {
+            var handedToRuntime = false
+            try {
+                handedToRuntime = launchPrepared()
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                setShowBootingSplash(false)
+                app.gamenative.ui.util.SnackbarManager.show(failure.message ?: "Game setup failed")
+            } finally {
+                if (!handedToRuntime && setupGameId != null)
+                    app.gamenative.ex.tools.GameRuntimeLeases.release(setupGameId)
             }
         }
     }
@@ -732,7 +765,11 @@ class MainViewModel @Inject constructor(
                     _uiEvent.send(MainUiEvent.ShowDebugReportDialog(appId))
                 }
 
-                handleExitCloudSync(context, appId, gameId)
+                try { handleExitCloudSync(context, appId, gameId) }
+                finally {
+                    if (ContainerUtils.extractGameSourceFromContainerId(appId) == GameSource.STEAM)
+                        app.gamenative.ex.tools.GameRuntimeLeases.release(gameId)
+                }
                 closeSync.complete()
 
                 // Prompt user to save temporary container configuration if one was applied
@@ -804,6 +841,8 @@ class MainViewModel @Inject constructor(
             // backstop: a launch cancelled before it runs, or one that throws before the sync, must not
             // leave the delete waiting forever.
             closeSync.complete()
+            if (ContainerUtils.extractGameSourceFromContainerId(appId) == GameSource.STEAM)
+                app.gamenative.ex.tools.GameRuntimeLeases.release(ContainerUtils.extractGameIdFromContainerId(appId))
         }
     }
 
@@ -838,7 +877,8 @@ class MainViewModel @Inject constructor(
         val gameSource = ContainerUtils.extractGameSourceFromContainerId(appId)
         // isOffline is derived from Steam's login state (see PluviaMain's startDestination / onClickPlay)
         // and is meaningless for GOG/Epic, which check their own auth internally — only gate Steam on it.
-        val isLocalSavesOnly = ContainerUtils.isLocalSavesOnly(context, appId)
+        val isLocalSavesOnly = ContainerUtils.isLocalSavesOnly(context, appId) ||
+            (gameSource == GameSource.STEAM && app.gamenative.ex.tools.ProviderCloudPolicy.localSavesOnly(gameId))
         if (isLocalSavesOnly || (gameSource == GameSource.STEAM && isOffline.value)) {
             Timber.tag("Exit").i("Local saves only or offline mode enabled for $appId — skipping cloud sync on exit")
             if (!isLocalSavesOnly && gameSource == GameSource.STEAM) {

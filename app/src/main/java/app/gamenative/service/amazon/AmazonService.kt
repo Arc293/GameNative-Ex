@@ -497,6 +497,7 @@ class AmazonService : Service() {
 
             val job = instance.serviceScope.launch {
                 try {
+                    GameDownloadService.awaitDownloadSlot(context, GameSource.AMAZON, productId, downloadInfo)
                     val result = instance.amazonDownloadManager.downloadGame(
                         context = context,
                         game = game,
@@ -514,7 +515,7 @@ class AmazonService : Service() {
                         )
 
                         // Unregister from queue (will auto-resume next paused download)
-                        GameDownloadService.unregisterDownload(context, GameSource.AMAZON, productId)
+                        GameDownloadService.unregisterDownload(context, GameSource.AMAZON, productId, downloadInfo)
                     } else {
                         val error = result.exceptionOrNull()
                         Timber.tag("Amazon").e(error, "Download failed for $productId")
@@ -533,6 +534,7 @@ class AmazonService : Service() {
                 } finally {
                     instance.activeDownloads.remove(productId, downloadInfo)
                     instance.activeDownloadPaths.remove(productId)
+                    GameDownloadService.finishDownloadAttempt(context, GameSource.AMAZON, productId, downloadInfo)
                     PluviaApp.events.emitJava(
                         AndroidEvent.DownloadStatusChanged(game.appId, false)
                     )
@@ -540,6 +542,7 @@ class AmazonService : Service() {
             }
 
             downloadInfo.setDownloadJob(job)
+            job.invokeOnCompletion { GameDownloadService.finishDownloadAttempt(context, GameSource.AMAZON, productId, downloadInfo) }
             return Result.success(downloadInfo)
         }
 

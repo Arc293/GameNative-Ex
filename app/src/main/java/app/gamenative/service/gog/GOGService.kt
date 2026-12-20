@@ -389,6 +389,7 @@ class GOGService : Service() {
             // Launch download in service scope so it runs independently
             val job = instance.scope.launch {
                 try {
+                    GameDownloadService.awaitDownloadSlot(context, GameSource.GOG, gameId, downloadInfo)
                     Timber.d("[Download] Starting download for game $gameId")
                     val commonRedistDir = File(installPath, "_CommonRedist")
                     Timber.tag("GOG").d("Will install dependencies to _CommonRedist")
@@ -408,7 +409,7 @@ class GOGService : Service() {
                         Timber.i("[Download] Completed successfully for game $gameId")
 
                         // Transfer is complete - unregister from GameDownloadService
-                        GameDownloadService.unregisterDownload(context, GameSource.GOG, gameId)
+                        GameDownloadService.unregisterDownload(context, GameSource.GOG, gameId, downloadInfo)
 
                         // Download cloud saves so they're ready before first launch.
                         // Status message keeps isDownloading() true so Play stays hidden during sync.
@@ -457,11 +458,13 @@ class GOGService : Service() {
                 } finally {
                     // Remove from activeDownloads for both success and failure
                     // so UI knows download is complete and to prevent stale entries
-                    instance.activeDownloads.remove(gameId)
+                    instance.activeDownloads.remove(gameId, downloadInfo)
+                    GameDownloadService.finishDownloadAttempt(context, GameSource.GOG, gameId, downloadInfo)
                     Timber.d("[Download] Finished for game $gameId, progress: ${downloadInfo.getProgress()}, active: ${downloadInfo.isActive()}")
                 }
             }
             downloadInfo.setDownloadJob(job)
+            job.invokeOnCompletion { GameDownloadService.finishDownloadAttempt(context, GameSource.GOG, gameId, downloadInfo) }
 
             return Result.success(downloadInfo)
         }

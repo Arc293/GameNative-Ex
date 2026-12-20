@@ -138,6 +138,7 @@ fun HomeLibraryScreen(
     onDownloadsClick: () -> Unit = {},
     isOffline: Boolean = false,
     isSteamConnected: Boolean = false,
+    initialGameId: Int? = null,
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val importState by viewModel.importState.collectAsStateWithLifecycle()
@@ -163,6 +164,7 @@ fun HomeLibraryScreen(
         onLogout = onLogout,
         onGoOnline = onGoOnline,
         onDownloadsClick = onDownloadsClick,
+        initialGameId = initialGameId,
         onSourceToggle = viewModel::onSourceToggle,
         onAddCustomGameFolder = viewModel::addCustomGameFolder,
         onSortOptionChanged = viewModel::onSortOptionChanged,
@@ -222,6 +224,7 @@ private fun LibraryScreenContent(
     onNextTab: () -> Unit,
     isOffline: Boolean = false,
     isSteamConnected: Boolean = false,
+    initialGameId: Int? = null,
 ) {
     val context = LocalContext.current
     val lifecycleScope = LocalLifecycleOwner.current.lifecycleScope
@@ -372,6 +375,15 @@ private fun LibraryScreenContent(
     var wasOptionsPanelOpen by remember { mutableStateOf(false) }
     // Keep a stable reference to the selected item so detail view doesn't disappear during list refresh/pagination.
     var selectedLibraryItem by remember { mutableStateOf<LibraryItem?>(null) }
+    LaunchedEffect(initialGameId) {
+        initialGameId?.let { id ->
+            val appId = "STEAM_$id"
+            selectedAppId = appId
+            selectedLibraryItem = state.appInfoList.firstOrNull { it.appId == appId }
+                ?: LibraryItem(appId = appId, name = SteamService.getAppInfoOf(id)?.name ?: "Steam $id")
+        }
+    }
+
     val favorites by FavoritesManager.favorites.collectAsStateWithLifecycle()
     val favoritesLoaded by FavoritesManager.loaded.collectAsStateWithLifecycle()
     val filterFabExpanded by remember(currentPaneType, listState, carouselListState) {

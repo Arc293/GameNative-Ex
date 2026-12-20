@@ -606,7 +606,7 @@ fun PluviaMain(
                             context, launchRequest.appId, launchRequest.containerConfig,
                         )
                     }
-                    val homeRoute = PluviaScreen.Home.route + "?offline={offline}"
+                    val homeRoute = PluviaScreen.Home.route + "?offline={offline}&exAppId={exAppId}"
                     if (navController.currentDestination?.route != homeRoute) {
                         navController.navigate(PluviaScreen.Home.route + "?offline=false") {
                             popUpTo(navController.graph.startDestinationId) { saveState = false }
@@ -711,12 +711,12 @@ fun PluviaMain(
                                 val targetRoute = viewModel.getPersistedRoute() ?: PluviaScreen.Home.route
                                 if (currentRoute == PluviaScreen.LoginUser.route) {
                                     navController.navigateFromLoginIfNeeded(targetRoute, "LogonEnded")
-                                } else if (currentRoute == PluviaScreen.Home.route + "?offline={offline}") {
+                                } else if (currentRoute == PluviaScreen.Home.route + "?offline={offline}&exAppId={exAppId}") {
                                     val isCurrentlyOffline = navController.currentBackStackEntry
                                         ?.arguments?.getBoolean("offline") ?: false
                                     if (isCurrentlyOffline) {
                                         navController.navigate(PluviaScreen.Home.route + "?offline=false") {
-                                            popUpTo(PluviaScreen.Home.route + "?offline={offline}") {
+                                            popUpTo(PluviaScreen.Home.route + "?offline={offline}&exAppId={exAppId}") {
                                                 inclusive = true
                                             }
                                         }
@@ -1969,10 +1969,25 @@ fun PluviaMain(
                     )
                 }
                 /** Library, Downloads **/
+                composable(route = PluviaScreen.ExFeatures.route) {
+                    app.gamenative.ex.ui.ExScreen(
+                        onBack = { navController.navigateUp() },
+                        onOpenGame = { appId ->
+                            navController.navigate(PluviaScreen.Home.route + "?offline=${!SteamService.isLoggedIn}&exAppId=$appId") {
+                                popUpTo(PluviaScreen.Home.route + "?offline={offline}&exAppId={exAppId}") { inclusive = true }
+                            }
+                        },
+                    )
+                }
+
                 composable(
-                    route = PluviaScreen.Home.route + "?offline={offline}",
+                    route = PluviaScreen.Home.route + "?offline={offline}&exAppId={exAppId}",
                     deepLinks = listOf(navDeepLink { uriPattern = "pluvia://home" }),
                     arguments = listOf(
+                        navArgument("exAppId") {
+                            type = NavType.IntType
+                            defaultValue = 0
+                        },
                         navArgument("offline") {
                             type = NavType.BoolType
                             defaultValue = false // default when the query param isn’t present
@@ -2125,6 +2140,7 @@ fun PluviaMain(
                         },
                         isOffline = isOffline,
                         isSteamConnected = state.isSteamConnected,
+                        initialGameId = backStackEntry.arguments?.getInt("exAppId")?.takeIf { it > 0 },
                     )
                 }
 
@@ -2329,7 +2345,8 @@ fun preLaunchApp(
         }
 
         val gameSource = ContainerUtils.extractGameSourceFromContainerId(appId)
-        val isLocalSavesOnly = ContainerUtils.isLocalSavesOnly(context, appId)
+        val isLocalSavesOnly = ContainerUtils.isLocalSavesOnly(context, appId) ||
+            (gameSource == GameSource.STEAM && app.gamenative.ex.tools.ProviderCloudPolicy.localSavesOnly(gameId))
 
         // Migrate legacy on-disk imagefs layout (e.g. legacy Proton → shared paths) before manifest
         // installs or launch deps — resolveMissingManifestInstallRequests can install Proton too.

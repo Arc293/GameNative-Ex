@@ -478,6 +478,7 @@ class EpicService : Service() {
             // Start download in background
             val job = instance.scope.launch {
                 try {
+                    GameDownloadService.awaitDownloadSlot(context, GameSource.EPIC, appId.toString(), downloadInfo)
                     val commonRedistDir = File(installPath, "_CommonRedist")
                     Timber.tag("Epic").i("Starting download for game: ${game.title}, gameId: ${game.id}")
 
@@ -497,7 +498,7 @@ class EpicService : Service() {
                         Timber.i("[Download] Completed successfully for game $gameId")
 
                         // Transfer is complete - unregister from GameDownloadService
-                        GameDownloadService.unregisterDownload(context, GameSource.EPIC, appId.toString())
+                        GameDownloadService.unregisterDownload(context, GameSource.EPIC, appId.toString(), downloadInfo)
 
                         // Download cloud saves so they're ready before first launch.
                         // Status message keeps isDownloading() true so Play stays hidden during sync.
@@ -545,11 +546,13 @@ class EpicService : Service() {
                     downloadInfo.setProgress(-1.0f)
                     SnackbarManager.show("Download error: ${e.message ?: "Unknown error"}")
                 } finally {
-                    instance.activeDownloads.remove(appId)
+                    instance.activeDownloads.remove(appId, downloadInfo)
+                    GameDownloadService.finishDownloadAttempt(context, GameSource.EPIC, appId.toString(), downloadInfo)
                     Timber.d("[Download] Finished for game $gameId, progress: ${downloadInfo.getProgress()}")
                 }
             }
             downloadInfo.setDownloadJob(job)
+            job.invokeOnCompletion { GameDownloadService.finishDownloadAttempt(context, GameSource.EPIC, appId.toString(), downloadInfo) }
 
             // Return the DownloadInfo immediately so caller can track progress
             return Result.success(downloadInfo)

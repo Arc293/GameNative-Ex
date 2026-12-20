@@ -1667,6 +1667,8 @@ fun XServerScreen(
         }
         onDispose {
             Timber.d("XServerScreen leaving, clearing back action")
+            // Activity recreation keeps the Wine session alive; its lease must survive too.
+            if (PluviaApp.xEnvironment == null && !isExiting.get()) releaseSteamRuntimeLease(appId)
             LsfgVkManager.stopVsyncClock()
             removePerformanceHud()
             performanceHudHost = null
@@ -2542,6 +2544,7 @@ fun XServerScreen(
                                 Timber.e(cleanupEx, "Error cleaning up environment after setup failure")
                             }
                             PluviaApp.xEnvironment = null
+                            releaseSteamRuntimeLease(appId)
                             onGameLaunchError?.invoke("Failed to setup wine: ${e.message}")
                         } finally {
                             setupExecutor.shutdown()
@@ -4435,8 +4438,24 @@ private fun setupXEnvironment(
                 containerVariantChanged = containerVariantChanged,
                 onError = onGameLaunchError
             )
-            if (container.isLaunchHeadlessSteam && gameSource == GameSource.STEAM && !bootToContainer) {
-                runSteamHostCegPass(appId, imageFs, guestProgramLauncherComponent, onGameLaunchError)
+            val managedSteamGame = gameSource == GameSource.STEAM &&
+                !app.gamenative.ex.GameNativeSetup.isAutomatic(context, ContainerUtils.extractGameIdFromContainerId(appId))
+            if (container.isLaunchHeadlessSteam && gameSource == GameSource.STEAM && !bootToContainer && !managedSteamGame) {
+                val capture = app.gamenative.ex.GameNativeSetup.begin(context, ContainerUtils.extractGameIdFromContainerId(appId))
+                try { runSteamHostCegPass(appId, imageFs, guestProgramLauncherComponent, onGameLaunchError) }
+                finally { capture?.finish() }
+            }
+            if (gameSource == GameSource.STEAM && !managedSteamGame) {
+                val gameId = ContainerUtils.extractGameIdFromContainerId(appId)
+                val settings = SteamService.findSteamSettingsDir(context, gameId)
+                if (settings != null && SteamService.cachedAchievementsAppId != gameId && SteamService.isLoggedIn) {
+                    val capture = app.gamenative.ex.GameNativeSetup.begin(context, gameId)
+                    try {
+                        runBlocking { SteamService.generateAchievements(gameId, settings) }
+                    } catch (e: Exception) {
+                        Timber.tag("achievements").e(e, "Failed to refresh achievement cache for appId=$gameId")
+                    } finally { capture?.finish() }
+                }
             }
             if (preInstallCommands.isNotEmpty()) {
                 PluviaApp.events.emit(AndroidEvent.SetBootingSplashText("Installing prerequisites..."))
@@ -4536,6 +4555,15 @@ private fun setupXEnvironment(
         environment.addComponent(VortekRendererComponent(xServer, UnixSocketConfig.createSocket(rootPath, UnixSocketConfig.VORTEK_SERVER_PATH), options2, context))
     }
 
+    if (gameSource == GameSource.STEAM) {
+        val numericId = ContainerUtils.extractGameIdFromContainerId(appId)
+        val gameRoot = File(SteamService.getAppDirPath(numericId))
+        val deployedPaths = app.gamenative.ex.ExIntegration.journal(context).runtimeOperations(
+            app.gamenative.ex.tools.FixTarget(numericId.toString(), gameRoot),
+        ).flatMap { it.entries }.filter { it.appliedHash != null }.map { it.path }
+        val existing = envVars.get("WINEDLLOVERRIDES").orEmpty()
+        envVars.put("WINEDLLOVERRIDES", app.gamenative.ex.tools.ManualDllOverrides.merge(existing, deployedPaths))
+    }
     guestProgramLauncherComponent.envVars = EnvVars().apply { putAll(envVars) }
 
     val gameTerminationCallback = Callback<Int> { status ->
@@ -4672,6 +4700,7 @@ private fun setupXEnvironment(
         } catch (cleanupEx: Exception) {
             Timber.e(cleanupEx, "Error during environment cleanup")
         }
+        releaseSteamRuntimeLease(appId)
         throw e
     }
 
@@ -4682,19 +4711,6 @@ private fun setupXEnvironment(
         var cachedAchAppId = SteamService.cachedAchievementsAppId
 
         if (gameIdInt != null && configDirectory != null) {
-            // Re-generate achievements (it should keep the already existing ones if they're there).
-            if (cachedAchAppId != gameIdInt && SteamService.isLoggedIn) {
-                try {
-                    runBlocking {
-                        SteamService.generateAchievements(gameIdInt, configDirectory)
-                        // Update reference to new value set by generateAchievements
-                        cachedAchAppId = SteamService.cachedAchievementsAppId
-                    }
-                } catch (e: Exception) {
-                    Timber.tag("achievements").e(e, "Failed to refresh achievement cache for appId=$gameIdInt")
-                }
-            }
-
             val watchDirs = SteamService.getGseSaveDirs(context, gameIdInt)
             val cachedAchievements = SteamService.cachedAchievements
                 .takeIf { cachedAchAppId == gameIdInt }
@@ -4727,6 +4743,11 @@ private fun setupXEnvironment(
     )
     return environment
 }
+private fun releaseSteamRuntimeLease(appId: String) {
+    if (ContainerUtils.extractGameSourceFromContainerId(appId) == GameSource.STEAM)
+        app.gamenative.ex.tools.GameRuntimeLeases.release(ContainerUtils.extractGameIdFromContainerId(appId))
+}
+
 private fun getWineStartCommand(
     context: Context,
     appId: String,
@@ -4750,6 +4771,7 @@ private fun getWineStartCommand(
     val isEpicGame = gameSource == GameSource.EPIC
     val isSteamGame = gameSource == GameSource.STEAM
     val gameId = ContainerUtils.extractGameIdFromContainerId(appId)
+    val exManaged = isSteamGame && !app.gamenative.ex.GameNativeSetup.isAutomatic(context, gameId)
 
     if (isSteamGame) {
         // Steam-specific setup
@@ -4757,9 +4779,13 @@ private fun getWineStartCommand(
             container.executablePath = SteamService.getInstalledExe(gameId)
             container.saveData()
         }
-        if (!container.isUseLegacyDRM && !ContainerUtils.isAbsoluteWindowsPath(container.executablePath)){
+        if (!exManaged && !container.isUseLegacyDRM && !ContainerUtils.isAbsoluteWindowsPath(container.executablePath)){
             // Create ColdClientLoader.ini file
-            SteamUtils.writeColdClientIni(gameId, container, appLaunchInfo)
+            app.gamenative.ex.tools.GameLocks.withLock(gameId.toString()) {
+                val capture = app.gamenative.ex.GameNativeSetup.begin(context, gameId)
+                try { SteamUtils.writeColdClientIni(gameId, container, appLaunchInfo) }
+                finally { capture?.finish() }
+            }
         }
         val controllerVdfText = SteamService.resolveSteamControllerVdfText(gameId)
         if (controllerVdfText.isNullOrEmpty()) {
@@ -4773,6 +4799,31 @@ private fun getWineStartCommand(
         "\"Z:/opt/apps/TestD3D.exe\""
     } else if (bootToContainer) {
         "\"wfm.exe\""
+    } else if (exManaged) {
+        val gameRoot = File(SteamService.getAppDirPath(gameId))
+        val activeTools = app.gamenative.ex.ExIntegration.journal(context).runtimeOperations(
+            app.gamenative.ex.tools.FixTarget(gameId.toString(), gameRoot),
+        )
+        val coldClient = activeTools.any { it.providerId == "coldclient" }
+        if (!coldClient && ContainerUtils.isAbsoluteWindowsPath(container.executablePath)) {
+            require(container.executablePath.none { it == '"' || it.code < 32 }) { "Invalid executable path" }
+            "\"${container.executablePath}\""
+        } else {
+            val drives = mutableMapOf<String, String>()
+            for (drive in Container.drivesIterator(container.drives)) drives[drive[0]] = drive[1]
+            val plan = app.gamenative.ex.tools.ManagedGameLaunch.plan(
+                root = gameRoot,
+                selectedExecutable = container.executablePath,
+                drives = drives,
+                coldClient = coldClient,
+                catalogExecutable = appLaunchInfo?.executable.orEmpty(),
+                catalogArguments = appLaunchInfo?.arguments.orEmpty(),
+                catalogWorkingDirectory = appLaunchInfo?.workingDir.orEmpty(),
+            )
+            guestProgramLauncherComponent.workingDir = plan.workingDirectory
+            envVars.put("WINEPATH", plan.winePath)
+            plan.arguments
+        }
     } else if (isGOGGame) {
         // For GOG games, use GOGService to get the launch command
         Timber.tag("XServerScreen").i("Launching GOG game: $gameId")
@@ -5434,11 +5485,15 @@ private fun unpackExecutableFile(
 ) {
     val imageFs = ImageFs.find(context)
     var output = StringBuilder()
+    val steamId = if (ContainerUtils.extractGameSourceFromContainerId(appId) == GameSource.STEAM)
+        ContainerUtils.extractGameIdFromContainerId(appId) else null
+    val queuedSteamless = steamId?.let { app.gamenative.ex.ExIntegration.hasQueuedSteamless(context, it) } == true
+    if (steamId != null && !queuedSteamless) app.gamenative.ex.tools.GameRuntimeLeases.acquire(steamId)
     val monoMsi = File(imageFs.getRootDir(), "opt/mono-gecko-offline/wine-mono-11.0.0-x86.msi")
     WineMsiCache.deleteCachedCopies(imageFs, monoMsi)
     WineMono.ensureBase(container, monoMsi, guestProgramLauncherComponent)
     WineMono.markOwnInstall(container, imageFs)
-    if (needsUnpacking || containerVariantChanged){
+    if (needsUnpacking || containerVariantChanged || queuedSteamless){
         try {
             PluviaApp.events.emit(AndroidEvent.SetBootingSplashText("Installing Mono..."))
             val monoOutput = WineMono.install(container, imageFs, monoMsi, guestProgramLauncherComponent)
@@ -5455,6 +5510,38 @@ private fun unpackExecutableFile(
             Timber.tag("installRedist").e(e, "Error installing redistributables: ${e.message}")
         }
     }
+    if (queuedSteamless) {
+        try {
+            PluviaApp.events.emit(AndroidEvent.SetBootingSplashText("Applying queued Steamless fix..."))
+            app.gamenative.ex.ExIntegration.runQueuedSteamless(context, steamId!!,
+                app.gamenative.ex.tools.SteamlessRuntime { input ->
+                    val name = "gamenative-ex-" + java.util.UUID.randomUUID().toString()
+                    val staging = File(imageFs.getRootDir(), "tmp/$name")
+                    check(staging.mkdirs()) { "Could not prepare Steamless runtime" }
+                    try {
+                        input.copyTo(File(staging, "input.exe"))
+                        File(staging, "run.bat").writeText("@echo off\r\nz:\\Steamless\\Steamless.CLI.exe \"z:\\tmp\\$name\\input.exe\"\r\n")
+                        guestProgramLauncherComponent.execShellCommand("wine z:\\tmp\\$name\\run.bat")
+                        val unpacked = File(staging, "input.exe.unpacked.exe")
+                        check(unpacked.isFile && unpacked.length() > 0) { "Steamless produced no output; the executable may not use a supported SteamStub version" }
+                        unpacked.copyTo(File(input.parentFile, "input.exe.unpacked.exe"), overwrite = true)
+                    } finally {
+                        try { guestProgramLauncherComponent.execShellCommand("wineserver -k") }
+                        finally { staging.deleteRecursively() }
+                    }
+                },
+            )
+        } catch (e: Exception) {
+            onError?.invoke("Queued Steamless failed: ${e.message}")
+            throw IllegalStateException("Queued Steamless failed; cancel or retry it from Fixes", e)
+        }
+    }
+    if (steamId != null && queuedSteamless) app.gamenative.ex.tools.GameRuntimeLeases.acquire(steamId)
+    if (steamId != null && !app.gamenative.ex.GameNativeSetup.isAutomatic(context, steamId)) {
+        container.setNeedsUnpacking(false)
+        container.saveData()
+        return
+    }
     if (!needsUnpacking || ContainerUtils.extractGameSourceFromContainerId(appId) != GameSource.STEAM){
         // We need to clear the flag here, otherwise Mono installs every boot for non-steam games
         if (needsUnpacking) {
@@ -5464,6 +5551,7 @@ private fun unpackExecutableFile(
         }
         return
     }
+    val automaticCapture = steamId?.let { app.gamenative.ex.GameNativeSetup.begin(context, it) }
     try {
         val rootDir: File = imageFs.getRootDir()
 
@@ -5611,7 +5699,7 @@ private fun unpackExecutableFile(
         Timber.e("Error during unpacking: $e")
         onError?.invoke("Error during unpacking: ${e.message}")
     } finally {
-        // no-op
+        automaticCapture?.finish()
     }
 }
 

@@ -56,7 +56,8 @@ android {
     }
 
     defaultConfig {
-        applicationId = "app.gamenative"
+        applicationId = "app.gamenative.steamidra"
+        versionNameSuffix = "-ex.1"
 
         minSdk = 26
 

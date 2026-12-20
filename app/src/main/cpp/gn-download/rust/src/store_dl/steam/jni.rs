@@ -25,9 +25,7 @@
 //! `Long`s; they are sent as unsigned decimal strings (`Long.toUnsignedString`) so high-bit
 //! values survive the trip (a raw JSON number would also be accepted and bit-cast).
 
-use crate::store_dl::steam::depot_downloader::{
-    self, DepotDownloadResult, ResolvedDepotSpec,
-};
+use crate::store_dl::steam::depot_downloader::{self, DepotDownloadResult, ResolvedDepotSpec};
 use crate::store_dl::steam::pb::ccontentserverdirectory::CContentServerDirectoryServerInfo;
 use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
 use jni::sys::{jint, jlong, JNI_FALSE, JNI_TRUE, JNI_VERSION_1_6};
@@ -163,7 +161,11 @@ fn call_progress(
             JValue::Long(progress.depot_total as jlong),
             JValue::Int(progress.depots_done as jint),
             JValue::Int(progress.depots_total as jint),
-            JValue::Bool(if progress.verifying { JNI_TRUE } else { JNI_FALSE }),
+            JValue::Bool(if progress.verifying {
+                JNI_TRUE
+            } else {
+                JNI_FALSE
+            }),
         ],
     );
     clear_pending_exception(env);
@@ -231,7 +233,10 @@ fn refresh_manifest_request_code(listener: &GlobalRef, depot_id: u32, manifest_i
             obj,
             "refreshManifestRequestCode",
             "(IJ)J",
-            &[JValue::Int(depot_id as jint), JValue::Long(manifest_id as jlong)],
+            &[
+                JValue::Int(depot_id as jint),
+                JValue::Long(manifest_id as jlong),
+            ],
         ) {
             Ok(value) => {
                 if let Ok(v) = value.j() {
@@ -347,6 +352,11 @@ fn parse_depots(value: Option<&Value>) -> Vec<ResolvedDepotSpec> {
                     .unwrap_or_default(),
             ),
             manifest_request_code: json_u64(entry.get("manifest_request_code")),
+            supplied_manifest_path: entry
+                .get("supplied_manifest_path")
+                .and_then(|value| value.as_str())
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned),
         });
     }
     depots
@@ -414,12 +424,14 @@ pub extern "system" fn Java_app_gamenative_service_download_NativeSteamDownload_
     };
     let install_dir = get_str("install_dir");
     let ca_bundle_path = get_str("ca_bundle_path");
-    let fresh = plan
-        .get("fresh")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let fresh = plan.get("fresh").and_then(|v| v.as_bool()).unwrap_or(false);
     // Files the app patched (DRM) — the delta must never trust them, whatever the manifests say.
     // Absent = none, which is the case for every non-Steam caller.
+    let filename_policy = match plan.get("filename_policy").and_then(Value::as_str) {
+        None | Some("windows") => crate::store_dl::steam::depot_writer::FilenamePolicy::Windows,
+        Some("exact") => crate::store_dl::steam::depot_writer::FilenamePolicy::Exact,
+        Some(_) => return fail(&mut env, &listener, "download: unsupported filename_policy"),
+    };
     let untrusted_paths: Vec<String> = plan
         .get("untrusted_paths")
         .and_then(|v| v.as_array())
@@ -502,7 +514,7 @@ pub extern "system" fn Java_app_gamenative_service_download_NativeSteamDownload_
         let log_fn = |line: &str| android_log(line);
         let log_cb: Option<crate::store_dl::steam::depot_writer::DepotLogCallback<'_>> =
             if pipeline_logs { Some(&log_fn) } else { None };
-        let result = depot_downloader::download_resolved_depots_with_cancel_progress(
+        let result = depot_downloader::download_resolved_depots_with_filename_policy(
             &install_dir,
             &depots,
             &servers,
@@ -517,6 +529,7 @@ pub extern "system" fn Java_app_gamenative_service_download_NativeSteamDownload_
             auth_token_refresher,
             log_cb,
             Some(on_status),
+            filename_policy,
         );
         dispatch_complete(listener, result);
     });
@@ -547,7 +560,6 @@ pub extern "system" fn Java_app_gamenative_service_download_NativeSteamDownload_
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -559,14 +571,29 @@ mod tests {
     #[test]
     fn json_u64_handles_signed_and_unsigned_forms() {
         // Unsigned string form (what Kotlin now sends).
-        assert_eq!(json_u64(Some(&json!("15135711086488298552"))), 15135711086488298552u64);
+        assert_eq!(
+            json_u64(Some(&json!("15135711086488298552"))),
+            15135711086488298552u64
+        );
         // Negative JSON number (legacy plan form) bit-casts back.
-        assert_eq!(json_u64(Some(&json!(-3311032987221253064i64))), 15135711086488298552u64);
+        assert_eq!(
+            json_u64(Some(&json!(-3311032987221253064i64))),
+            15135711086488298552u64
+        );
         // Negative string, for completeness.
-        assert_eq!(json_u64(Some(&json!("-3311032987221253064"))), 15135711086488298552u64);
+        assert_eq!(
+            json_u64(Some(&json!("-3311032987221253064"))),
+            15135711086488298552u64
+        );
         // Ordinary positive values.
-        assert_eq!(json_u64(Some(&json!(5671901464708035024u64))), 5671901464708035024u64);
-        assert_eq!(json_u64(Some(&json!("5671901464708035024"))), 5671901464708035024u64);
+        assert_eq!(
+            json_u64(Some(&json!(5671901464708035024u64))),
+            5671901464708035024u64
+        );
+        assert_eq!(
+            json_u64(Some(&json!("5671901464708035024"))),
+            5671901464708035024u64
+        );
         // Missing / malformed -> 0 (unavailable).
         assert_eq!(json_u64(None), 0);
         assert_eq!(json_u64(Some(&json!("not-a-number"))), 0);

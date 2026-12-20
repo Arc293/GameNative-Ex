@@ -8,18 +8,17 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.painter.BitmapPainter
 import androidx.compose.ui.graphics.toArgb
@@ -35,7 +34,7 @@ import com.google.zxing.EncodeHintType
 import com.google.zxing.WriterException
 import com.google.zxing.qrcode.QRCodeWriter
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Displays a QR code for [content] at the desired [size].
@@ -64,7 +63,9 @@ fun QrCodeImage(
             contentAlignment = Alignment.Center,
         ) {
             if (bitmap != null) {
-                val bitmapPainter = remember(bitmap) { BitmapPainter(bitmap.asImageBitmap()) }
+                val bitmapPainter = remember(bitmap) {
+                    BitmapPainter(bitmap.asImageBitmap(), filterQuality = FilterQuality.None)
+                }
                 Image(
                     painter = bitmapPainter,
                     contentDescription = null,
@@ -84,22 +85,20 @@ private fun rememberQrBitmap(content: String, size: Dp): Bitmap? {
     val density = LocalDensity.current
     val sizePx = with(density) { size.roundToPx() }
 
-    var bitmap by remember(content) {
+    var bitmap by remember(content, sizePx) {
         mutableStateOf<Bitmap?>(null)
     }
 
-    val ioScope = rememberCoroutineScope { Dispatchers.IO }
-    val bgColor = MaterialTheme.colorScheme.background.toArgb()
-    val onBgColor = MaterialTheme.colorScheme.onBackground.toArgb()
+    // Scanners expect dark modules on a light background, even in dark themes.
+    val bgColor = Color.White.toArgb()
+    val onBgColor = Color.Black.toArgb()
 
-    LaunchedEffect(bitmap) {
-        if (bitmap != null) return@LaunchedEffect
-
-        ioScope.launch {
+    LaunchedEffect(content, sizePx) {
+        bitmap = withContext(Dispatchers.Default) {
             val qrCodeWriter = QRCodeWriter()
 
             val encodeHints = mutableMapOf<EncodeHintType, Any?>().apply {
-                this[EncodeHintType.MARGIN] = 0
+                this[EncodeHintType.MARGIN] = 4
             }
 
             val bitmapMatrix = try {
@@ -132,7 +131,7 @@ private fun rememberQrBitmap(content: String, size: Dp): Bitmap? {
 
             newBitmap.setPixels(pixels, 0, matrixWidth, 0, 0, matrixWidth, matrixHeight)
 
-            bitmap = newBitmap
+            newBitmap
         }
     }
 

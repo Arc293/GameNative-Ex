@@ -44,7 +44,10 @@
         </intent>
     </queries>
 
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+
     <application
+        android:requestLegacyExternalStorage="true"
         android:name=".PluviaApp"
         android:usesCleartextTraffic="true"
         android:allowBackup="false"
@@ -101,14 +104,15 @@
                     android:scheme="gamenative" />
             </intent-filter>
             <intent-filter>
-                <action android:name="app.gamenative.LAUNCH_GAME" />
+                <action android:name="${applicationId}.LAUNCH_GAME" />
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="gamenative" android:host="run" />
+                <data android:scheme="gamenative-ex" android:host="run" />
+                <data android:scheme="steamidra" android:host="run" />
             </intent-filter>
 
             <!--Allows app window to be resized on Oculus Quest VR headsets-->
@@ -204,6 +208,11 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity-alias>
+        <service
+            android:name=".ex.clean.CleanDownloadForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
         <service
             android:name=".service.SteamService"
             android:enabled="true"

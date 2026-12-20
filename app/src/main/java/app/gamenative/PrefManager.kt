@@ -1533,6 +1533,11 @@ object PrefManager {
             setPref(DOWNLOAD_ON_WIFI_ONLY, value)
         }
 
+    private val CONCURRENT_GAME_DOWNLOADS = intPreferencesKey("steamidra_concurrent_games")
+    var concurrentGameDownloads: Int
+        get() = getPref(CONCURRENT_GAME_DOWNLOADS, 2).coerceIn(1, 4)
+        set(value) { setPref(CONCURRENT_GAME_DOWNLOADS, value.coerceIn(1, 4)) }
+
     // Maximum number of concurrent downloads (8=slow, 16=medium, 24=fast, 32=blazing)
     private val DOWNLOAD_SPEED = intPreferencesKey("download_speed")
     var downloadSpeed: Int

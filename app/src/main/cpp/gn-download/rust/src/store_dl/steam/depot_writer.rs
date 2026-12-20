@@ -241,8 +241,14 @@ pub type DepotChunkProgressCallback<'a> = &'a (dyn Fn(u64, u64, bool) + Sync);
 /// indefinitely (the Kotlin implementation bounds the CM round-trip).
 pub type CdnAuthTokenRefresher = Arc<dyn Fn(u32, &str) -> Option<String> + Send + Sync>;
 
+#[path = "ex/paths.rs"]
+mod ex_paths;
+pub use ex_paths::{FilenamePolicy, preflight_exact_destination, validate_exact_metadata};
+use ex_paths::{policy_path_key, reject_reserved_exact_paths, relative_link_is_safe, validate_link_target, validate_write_path};
+
 #[derive(Clone)]
 pub struct DepotWriteOptions<'a> {
+    pub filename_policy: FilenamePolicy,
     pub cdn_auth_token: &'a str,
     pub timeout: Duration,
     /// Fetch-pool size (network parallelism) = the tier's `maxDownloads`.
@@ -276,6 +282,7 @@ pub struct DepotWriteOptions<'a> {
 impl Default for DepotWriteOptions<'_> {
     fn default() -> Self {
         Self {
+            filename_policy: FilenamePolicy::Windows,
             cdn_auth_token: "",
             timeout: CdnClient::default_timeout(),
             max_workers: 8,
@@ -741,6 +748,17 @@ pub fn plan_depot_write(
     target_dir: &str,
     max_workers: u32,
 ) -> Result<DepotWritePlan, DepotWriteResult> {
+    plan_depot_write_with_policy(manifest, depot_key, server_count, target_dir, max_workers, FilenamePolicy::Windows)
+}
+
+pub fn plan_depot_write_with_policy(
+    manifest: &ContentManifest,
+    depot_key: &[u8],
+    server_count: usize,
+    target_dir: &str,
+    max_workers: u32,
+    filename_policy: FilenamePolicy,
+) -> Result<DepotWritePlan, DepotWriteResult> {
     if manifest.metadata.filenames_encrypted {
         return Err(DepotWriteResult::fail(
             "write_depot: manifest filenames are still encrypted",
@@ -763,6 +781,14 @@ pub fn plan_depot_write(
     // One cached resolver for the whole plan: metadata-bound, and this pass runs before the
     // driver loop (see `CaseResolver` — a per-file `resolve_existing_case` here is a stat per path
     // component, plus a directory scan for every not-yet-existing file).
+    if filename_policy == FilenamePolicy::Exact {
+        reject_reserved_exact_paths(manifest).map_err(DepotWriteResult::fail)?;
+    }
+    let path_key = |name: &str| policy_path_key(name, filename_policy);
+    let links: std::collections::HashMap<String, String> = manifest.files.iter()
+        .filter(|f| !f.linktarget.is_empty())
+        .map(|f| (path_key(&f.filename), f.linktarget.clone())).collect();
+    let mut exact_dirs: std::collections::HashMap<std::path::PathBuf, std::collections::HashSet<std::ffi::OsString>> = std::collections::HashMap::new();
     let mut resolver = crate::store_dl::CaseResolver::new();
     for (file_idx, file) in manifest.files.iter().enumerate() {
         if !path_is_safe(&file.filename) {
@@ -772,17 +798,49 @@ pub fn plan_depot_write(
         }
         // Re-spell to the on-disk case so Directory/Symlink actions land in the dir an earlier
         // depot already created (`Game/`) instead of mkdir-ing a duplicate (`game/`).
-        let rel = resolver.resolve(target_dir, &file.filename);
+        let rel = if filename_policy == FilenamePolicy::Exact {
+            file.filename.clone()
+        } else {
+            resolver.resolve(target_dir, &file.filename)
+        };
+        if filename_policy == FilenamePolicy::Exact {
+            let mut parent = Path::new(target_dir).to_path_buf();
+            for component in Path::new(&rel).components() {
+                if let Component::Normal(name) = component {
+                    let path = parent.join(name);
+                    if fs::symlink_metadata(&path).is_ok() {
+                        let entries = exact_dirs.entry(parent.clone()).or_insert_with(|| {
+                            fs::read_dir(&parent).into_iter().flatten().filter_map(Result::ok)
+                                .map(|entry| entry.file_name()).collect()
+                        });
+                        if !entries.contains(name) {
+                            return Err(DepotWriteResult::fail(format!("exact filenames: existing destination aliases '{}' with different spelling; choose a case-sensitive filesystem or an empty directory", path.display())));
+                        }
+                    }
+                    parent = path;
+                }
+            }
+        }
         let path = join_target_path(target_dir, &rel);
+        validate_write_path(target_dir, &rel, !file.linktarget.is_empty())
+            .map_err(DepotWriteResult::fail)?;
+        // Never write through a symlink installed by this manifest, regardless of entry order.
+        for parent in Path::new(&rel).ancestors().skip(1) {
+            if links.contains_key(&path_key(&parent.to_string_lossy())) {
+                return Err(DepotWriteResult::fail(format!("write_depot: symlink parent in '{}'", rel)));
+            }
+        }
         if !file.linktarget.is_empty() {
             // Path-traversal guard: symlinks are created up front (before any file write),
             // so an unchecked `sub -> ../../..` target lets a later `sub/x` write escape the
-            // install dir. Validate the target with the same relative-path rule.
-            if !crate::store_dl::rel_path_is_safe(&file.linktarget) {
+            // install dir. Resolve the target from the link parent and check link chains.
+            if !relative_link_is_safe(&file.filename, &file.linktarget) {
                 return Err(DepotWriteResult::fail(
                     format!("write_depot: unsafe linktarget '{}'", file.linktarget),
                 ));
             }
+            validate_link_target(target_dir, &file.filename, &file.linktarget, &links, filename_policy)
+                .map_err(DepotWriteResult::fail)?;
             plan.actions.push(DepotFileAction::Symlink {
                 path,
                 target: file.linktarget.clone(),
@@ -2183,14 +2241,22 @@ pub fn write_depot_sequential(
     target_dir: &str,
     options: DepotWriteOptions<'_>,
 ) -> DepotWriteResult {
-    let mut plan = match plan_depot_write(
+    let mut plan = match plan_depot_write_with_policy(
         manifest,
         depot_key,
         servers.len(),
         target_dir,
         options.max_workers,
+        options.filename_policy,
     ) {
-        Ok(plan) => plan,
+        Ok(plan) => {
+            if options.filename_policy == FilenamePolicy::Exact {
+                if let Err(error) = preflight_exact_destination(manifest, target_dir) {
+                    return DepotWriteResult::fail(error);
+                }
+            }
+            plan
+        }
         Err(error) => return error,
     };
 
@@ -3675,7 +3741,7 @@ fn create_directory(path: &str) -> Result<(), String> {
 fn create_symlink(path: &str, target: &str) -> Result<(), String> {
     let path_ref = Path::new(path);
     make_parent_dirs(path_ref)?;
-    if path_ref.exists() {
+    if fs::symlink_metadata(path_ref).is_ok() {
         fs::remove_file(path_ref).map_err(|err| format!("write_depot: unlink '{path}': {err}"))?;
     }
     create_platform_symlink(target, path_ref)
@@ -6044,4 +6110,6 @@ rename, a missing hash and a new file all fall through to the normal walk"
         out.extend_from_slice(&body);
         out
     }
+
+    include!("ex/writer_tests.rs");
 }

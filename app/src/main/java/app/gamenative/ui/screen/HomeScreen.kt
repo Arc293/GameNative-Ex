@@ -30,6 +30,7 @@ fun HomeScreen(
     onGoOnline: () -> Unit,
     isOffline: Boolean = false,
     isSteamConnected: Boolean = false,
+    initialGameId: Int? = null,
 ) {
     val homeState by viewModel.homeState.collectAsStateWithLifecycle()
 
@@ -54,6 +55,7 @@ fun HomeScreen(
             onDownloadsClick = { viewModel.onDestination(HomeDestination.Downloads) },
             isOffline = isOffline,
             isSteamConnected = isSteamConnected,
+            initialGameId = initialGameId,
         )
         HomeDestination.Downloads -> HomeDownloadsScreen(
             onBack = { viewModel.onDestination(HomeDestination.Library) },

@@ -1,3 +1,99 @@
+# GameNative-Ex for Android
+
+An integrated GameNative fork with Hubcap manifest imports and explicit game-file tools. Steam, Epic, GOG, Amazon, containers, controls, and the existing GameNative interface are retained. Imported games appear in the regular Steam library; no Custom Game registration is needed.
+
+Android package: `app.gamenative.steamidra`. Source namespace and JNI names remain `app.gamenative`. This is a separate installation from upstream GameNative, with separate app data. The upstream documentation below describes the inherited features; upstream download links do **not** distribute this fork.
+
+## Getting started
+
+1. Install the built APK on an ARM64 Android device (Android 10 or later for the modern flavor). Complete GameNative's runtime setup and sign in to Steam.
+2. Open **Ex catalog & tools** from the library menu, then **Settings**, and save a Hubcap API key.
+3. Search **Catalog**, then **Import** or **Import & download**. Choose the installation location through GameNative's storage settings. Registered titles also appear under **Registered** and in the main library.
+4. Use **Refresh** to fetch a newer manifest bundle. A paused or queued download retains its original bundle; finish or remove that download before changing its source. **Verify Files** checks the installed manifest version.
+5. Open a game's **Fixes** panel to preview a tool's file changes, apply it, inspect history, or restore its backup. Downloads, fixes, restores, and running games share a per-game mutation lock.
+
+The catalog hides DLC, soundtracks, tools, software and non-Windows entries by default, using batched public Steam metadata cached for 24 hours. Standalone re-releases remain visible. Exact app-ID searches and **Show DLC and other entries** reveal hidden entries; toggling the filter makes no Hubcap request. Search results favor exact and close title matches within the fetched page. Page counts refer to API entries, so filtered pages can contain fewer visible games. Unknown metadata stays visible when Steam is unavailable.
+
+CrakFiles search and file selection appear before Preview. Download or import a payload, then preview its files before applying. Disabled Preview explains the required next step; progress and errors remain visible at the bottom of Tools.
+
+## Manual clean files
+
+Open **Ex catalog & tools → Clean files**, or choose **Clean files** from a catalog result or Steam game page. Select **Steam account** or **Hubcap**, find a game, then explicitly load its depots. Select the depots you want, including Linux or macOS when supplied, choose a local destination, review the output paths, and start the download. Steam account downloads require access to the selected depots. Both sources use the signed-in Steam session for CDN access.
+
+Each depot is stored separately at `<destination>/<game>_<appId>/depot_<depotId>/<manifestId>/`. Manual downloads do not register a game or apply fixes. Current accessible branch manifests are available through Steam; Hubcap supplies the versions in its bundle. Cached Hubcap bundles are reused until **Refresh manifests** is selected. Refreshing discovery does not change an existing download's saved manifest selection.
+
+Track overall and per-depot progress under **Downloads → Clean files**. Pause, resume, or cancel without deleting partial files. Interrupted jobs remain paused after an app restart until you resume them. Resume requires the same destination and its ownership markers; unrelated existing directories are not overwritten. The app's configured parallel-download limit also applies to manual jobs.
+
+The default destination is app-specific external storage. For another writable local folder, allow the requested Android storage access. Local SD/USB folders are supported when mounted and writable; cloud document providers are not. Some Linux/macOS depots need a case-sensitive filesystem or symbolic links, which Android shared storage may not support. Use **Use internal app folder** for private app storage, or choose another compatible destination; app-specific files are removed when the app is uninstalled. Unsupported destinations report the required filesystem capability rather than changing filenames or dropping files. Downloading a Linux depot does not add native Linux game execution support.
+
+## Included tools
+
+| Tool | Behavior |
+| --- | --- |
+| Online Fix | Opens the browser search; downloaded archives can be imported manually. No site credentials are stored. |
+| CrakFiles | Searches the curated catalog, downloads selected archives, previews and applies their files. |
+| Goldberg / ColdClient | Uses bundled GameNative components or an imported payload; writes per-game configuration. ColdClient uses a game-local loader. |
+| ColdLoader | Imports matching proxy/client components and enables the Wine native proxy override for that game. |
+| Steamless | Queues a selected executable for processing in Wine before the next game launch. Applies the output through the rollback journal. |
+| SmokeAPI / CreamAPI / Uplay R1/R2 | Imports matching payloads and generates configuration. These payloads are not bundled. |
+
+GameNative automatic setup is the default for each game and follows its existing launch settings. In the game's Fixes menu, turning off **Automatic GameNative setup** restores tracked originals and removes generated setup files before enabling manual fixes. Saves are preserved. Restore failures leave automatic mode enabled; older setups without a restore record require clean-file recovery first. Existing manual fixes remain in manual mode. Restore manual fixes and cancel queued Steamless before switching automatic setup back on.
+
+After reinstall or verification, automatic setup reconciles tracked files that already match their recorded originals, including generated files that are already absent. Remaining changes retain their undo records. Unknown changed content, damaged backups and interrupted captures still block cleanup rather than overwrite files. Manual ColdClient carries the selected executable's launch arguments and working directory into its configuration and includes the bundled injection files when the game's unpack setting requests them. Verified imported fixes using supported proxy DLLs receive native Wine loading overrides without removing unrelated overrides.
+
+ZIP, 7z and RAR tool archives are supported, including password-protected archives supported by the bundled libarchive. Archive paths and sizes are checked before extraction. A fix does not automatically run merely because a game was downloaded. Game updates/verification mark affected fix history stale; rollback refuses to overwrite newer or unexpected file contents.
+
+Parallel downloads are configurable from 1–4 games and share a bounded worker budget across stores. Recent tool imports can be selected again. Backups cover explicitly selected saves/config folders, plus automatic file backups for fixes; they are not whole-game snapshots. Settings export/import excludes keys, passwords and Steam sessions. Hubcap registrations do not grant Steam account licenses or Steam Cloud access; provider-only installations use local saves.
+
+## Build and validation
+
+Use JDK 17, Android SDK 36, NDK `27.3.13750724`, and Rust with Android targets. Set `ANDROID_NDK_HOME` and configure `sdk.dir` in local.properties (or `ANDROID_HOME`). The native downloader must be rebuilt when its Rust source changes:
+
+```sh
+rustup target add aarch64-linux-android armv7-linux-androideabi
+bash tools/build-gn-download.sh
+bash tools/build-gpu-helper.sh
+./gradlew :app:assembleModernDebug
+./gradlew :app:testModernDebugUnitTest --tests 'app.gamenative.ex.*' --tests 'app.gamenative.service.download.*'
+cargo test --locked --release --manifest-path app/src/main/cpp/gn-download/rust/Cargo.toml
+```
+
+APK output: `app/build/outputs/apk/modern/debug/app-modern-debug.apk` (development signing). Upstream binary update prompts are disabled because GameNative APKs cannot update this separate package; install future fork builds manually until a fork release feed is configured. Room/Keystore instrumentation tests are under `app/src/androidTest/java/app/gamenative/ex`. Five upstream Rust path-casing tests require a case-sensitive filesystem; they fail on a typical case-insensitive macOS volume even before this fork's changes.
+
+Physical-device acceptance is still required for real Hubcap/Steam downloads, pause/resume across process death, Wine/Steamless, representative fix archives, and game compatibility. Compilation and host tests do not establish those outcomes. Hubcap credentials and a Steam session are supplied in the app, never in the repository.
+
+## Android VM testing
+
+Use an ARM64 system image for the modern APK; an x86 emulator cannot exercise its ARM64 native libraries. After starting an Android 10+ ARM64 emulator and selecting its serial with `ANDROID_SERIAL`:
+
+```sh
+./gradlew :app:assembleModernDebug :app:assembleModernDebugAndroidTest
+adb install -r app/build/outputs/apk/modern/debug/app-modern-debug.apk
+adb install -r app/build/outputs/apk/androidTest/modern/debug/app-modern-debug-androidTest.apk
+adb shell am instrument -w -r -e package app.gamenative.ex \
+  app.gamenative.steamidra.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+The instrumentation suite covers Room registration replacement/removal, Android Keystore storage, supplied-manifest installation through the packaged JNI downloader, manifest identity rejection, native archive extraction, unsafe archive path rejection, and the packaged Vulkan capability probe. It uses synthetic local fixtures and needs no Steam login or Hubcap key. Add `-e requireVulkan true` when the test device is configured to expose Vulkan; this additionally requires a usable version and nonempty device extensions. Real downloads, Wine/game launches, and GPU performance require separate acceptance tests.
+
+The initial Android 15 / API 35 ARM64 VM run passed all 6 then-existing instrumentation tests and all 254 cross-compiled Rust tests, including the five path-casing tests that fail on macOS. Normal startup exposed a bug in the inherited `libwinlator_11.so`: its Vulkan request omitted application information and it dereferenced a device handle without checking the returned count. A standalone diagnostic on the same Mac sees the Apple M1 Pro device when application information is supplied, but returns zero devices for the old request.
+
+`GPUHelper` now uses `libgamenative_gpu.so`, built from the repository's C source with explicit application information and empty-device checks. Separate JNI entry points prevent accidental binding to the older Winlator symbols. Run `bash tools/build-gpu-helper.sh` after changing the probe. `bash tools/build-gpu-helper.sh --tests` also builds `app/build/gpu-helper-tests/gpu-helper-tests`; push it to `/data/local/tmp/` and run it on ARM64 Android to check empty, disappearing, null, valid, and incomplete device enumeration responses. This probe fix does not establish Vulkan game compatibility or performance in an emulator.
+
+After this fix, all 8 instrumentation tests passed with `requireVulkan=true`, all 5 native probe cases passed, and the app reached its sign-in screen with no crash recorded. The visible API 35 emulator ran with `-gpu host -feature Vulkan`; the probe identified the Apple M1 Pro through the emulator as Vulkan 1.3.0. No macOS driver installation or system configuration change was needed.
+
+The QR renderer now uses black-on-white pixels in every theme, a four-module quiet zone, and sharp scaling. Two additional screenshot-decoding tests cover light and dark themes; all 10 instrumentation tests passed after this change. A normal decoder also read the live Steam QR from the emulator screenshot without color inversion. Steam Guard approval still requires manual testing on the user's phone.
+
+## Keeping up with GameNative
+
+Upstream updates are maintainable but cannot be guaranteed conflict-free. Most additions live under `ex/`; the shared download scheduler, Steam service, library screens, launch lifecycle, and native downloader also modify upstream files and require review when GameNative changes them.
+
+Keep fork changes committed in focused patches. Fetch upstream and merge its `master` into a temporary integration branch, resolve source conflicts, rebuild the native downloader and GPU probe with `tools/build-gn-download.sh` and `tools/build-gpu-helper.sh`, and run the JVM, Rust, and Android instrumentation suites above before updating the maintained fork branch. Resolve native-library conflicts by rebuilding the merged source, not by choosing one side's `.so` files. Also smoke-test every store's download queue and the game launch/exit lifecycle: a clean textual merge alone does not establish compatibility. Keep this fork's application ID and release feed separate from upstream.
+
+Based on [GameNative](https://github.com/utkarshdalal/GameNative) at `c78519cd9ab25f48f42b1528bd9b027f5c468403`, with workflows inspired by [SFF](https://github.com/drappula/SFF). Existing GPL licensing and upstream attribution are retained.
+
+---
+
 <div align="center">
 
 # GameNative

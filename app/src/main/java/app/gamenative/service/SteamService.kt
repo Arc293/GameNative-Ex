@@ -19,6 +19,8 @@ import app.gamenative.service.handler.GameInviteHandler
 import androidx.room.withTransaction
 import app.gamenative.BuildConfig
 import app.gamenative.NetworkMonitor
+import app.gamenative.ex.ExIntegration
+import app.gamenative.ex.tools.GameLocks
 import app.gamenative.PluviaApp
 import app.gamenative.PrefManager
 import app.gamenative.R
@@ -93,7 +95,6 @@ import app.gamenative.steam.CloudConfigStoreService
 import app.gamenative.steam.SteamCollectionParser
 import `in`.dragonbra.javasteam.rpc.service.FamilyGroups
 import `in`.dragonbra.javasteam.rpc.service.Player
-import `in`.dragonbra.javasteam.steam.authentication.AuthPollResult
 import `in`.dragonbra.javasteam.steam.authentication.AuthSessionDetails
 import `in`.dragonbra.javasteam.steam.authentication.AuthenticationException
 import `in`.dragonbra.javasteam.steam.authentication.IAuthenticator
@@ -542,6 +543,7 @@ class SteamService : Service(), IChallengeUrlChanged {
 
         var isStopping: Boolean = false
             private set
+        @Volatile
         var isConnected: Boolean = false
             private set
         var isRunning: Boolean = false
@@ -550,6 +552,8 @@ class SteamService : Service(), IChallengeUrlChanged {
             private set
         val isLoggedIn: Boolean
             get() = instance?.steamClient?.steamID?.isValid == true
+        private val qrSessionGeneration = AtomicInteger()
+        @Volatile
         var isWaitingForQRAuth: Boolean = false
             private set
 
@@ -1339,7 +1343,7 @@ class SteamService : Service(), IChallengeUrlChanged {
         }
 
         fun getAppInfoOf(appId: Int): SteamApp? {
-            return runBlocking(Dispatchers.IO) { instance?.appDao?.findApp(appId) }
+            return ExIntegration.decorate(appId, runBlocking(Dispatchers.IO) { instance?.appDao?.findApp(appId) })
         }
 
         fun getDownloadingAppInfoOf(appId: Int): DownloadingAppInfo? {
@@ -1683,6 +1687,9 @@ class SteamService : Service(), IChallengeUrlChanged {
 
         fun getMainAppDepots(appId: Int, containerLanguage: String): Map<Int, DepotInfo> {
             val appInfo = getAppInfoOf(appId) ?: return emptyMap()
+            if (ExIntegration.bundle(appId) != null) {
+                return resolveDownloadableDepots(appInfo.depots, containerLanguage, null, null)
+            }
             val ownedDlc = runBlocking { getOwnedAppDlc(appId) }
             val hasSteamUnlockedBranch = runBlocking { getSteamUnlockedBranches(appId).isNotEmpty() }
             val licensedDepots = getLicensedDepotIds(appId)?.toMutableSet()
@@ -1735,6 +1742,7 @@ class SteamService : Service(), IChallengeUrlChanged {
          * @return Map of app ID to depot ID to depot info
          */
         fun getDownloadableDepots(appId: Int, preferredLanguage: String): Map<Int, DepotInfo> {
+            if (ExIntegration.bundle(appId) != null) return getMainAppDepots(appId, preferredLanguage)
             val appInfo = getAppInfoOf(appId) ?: return emptyMap()
             val ownedDlc = runBlocking { getOwnedAppDlc(appId) }
             val hasSteamUnlockedBranch = runBlocking { getSteamUnlockedBranches(appId).isNotEmpty() }
@@ -1978,7 +1986,7 @@ class SteamService : Service(), IChallengeUrlChanged {
             // Use DepotDownloader to fetch manifests
             val steamClient = instance?.steamClient
             val licenses = runBlocking { getLicensesFromDb() }
-            if (steamClient == null || licenses.isEmpty()) {
+            if ((steamClient == null || licenses.isEmpty()) && ExIntegration.bundle(appId) == null) {
                 Timber.w("Cannot fetch manifests: steamClient or licenses not available")
                 // Fallback to last resort
                 return (
@@ -2000,6 +2008,9 @@ class SteamService : Service(), IChallengeUrlChanged {
                 val man = DepotManifest.loadFromFile(
                     DepotManifestFiles.manifestFile(getAppDirPath(appId), depot.depotId, mi.gid).absolutePath,
                 )
+                ExIntegration.bundle(appId)?.depots?.firstOrNull { it.depotId == depot.depotId }?.let { supplied ->
+                    man?.decryptFilenames(supplied.depotKeyHex.chunked(2).map { it.toInt(16).toByte() }.toByteArray())
+                }
 
                 Timber.d("Using manifest for depot ${depot.depotId}  size=${mi.size}")
 
@@ -2064,6 +2075,13 @@ class SteamService : Service(), IChallengeUrlChanged {
         suspend fun deleteApp(appId: Int): Boolean = withContext(Dispatchers.IO) {
             // the close-time cloud sync uploads out of this install dir; deleting mid-upload leaves it half sent.
             CloseSyncTracker.awaitIdle(CloseSyncTracker.keyOf(GameSource.STEAM, appId))
+            getAppDownloadInfo(appId)?.let { download ->
+                download.cancel()
+                download.awaitCompletion()
+            }
+            val deletionLease = GameLocks.tryAcquire(appId.toString())
+                ?: return@withContext false
+            try {
             // snapshot path before marker removal (removing the marker changes resolution)
             val appInfo = getInstalledApp(appId)
             val result = if (appInfo?.isImported == true) {
@@ -2114,7 +2132,11 @@ class SteamService : Service(), IChallengeUrlChanged {
                 }
             }
 
+            if (result) ExIntegration.forgetInstallation(appId)
             return@withContext result
+            } finally {
+                deletionLease.close()
+            }
         }
 
         /**
@@ -2135,6 +2157,7 @@ class SteamService : Service(), IChallengeUrlChanged {
          * point of the split: VERIFY repairs the installed build, UPDATE moves to the current one.
          */
         fun downloadApp(appId: Int, mode: SteamDownloadMode): DownloadInfo? {
+            ExIntegration.pin(appId, forVerification = mode == SteamDownloadMode.VERIFY)
             val currentDownloadInfo = downloadJobs[appId]
             if (currentDownloadInfo != null) {
                 val branch = getDownloadingAppInfoOf(appId)?.branch
@@ -2191,6 +2214,7 @@ class SteamService : Service(), IChallengeUrlChanged {
             mode: SteamDownloadMode,
         ): DownloadInfo? {
             if (!checkWifiOrNotify()) return null
+            ExIntegration.pin(appId, forVerification = mode == SteamDownloadMode.VERIFY)
             // A queued (auto-paused) entry being resumed keeps showing "Queued" until the
             // fresh DownloadInfo replaces it below, and depot resolution can take a moment;
             // re-seed its status now so the screen reflects the resume immediately.
@@ -2662,6 +2686,9 @@ class SteamService : Service(), IChallengeUrlChanged {
                 return null
             }
 
+            // Freeze the selection before this game can wait behind another queued transfer.
+            ExIntegration.pin(appId, forVerification = mode == SteamDownloadMode.VERIFY)
+
             Timber.i("Starting download for $appId")
             Timber.i("App contains ${mainAppDepots.size} depot(s): ${mainAppDepots.keys}")
             Timber.i("DLC contains ${dlcAppDepots.size} depot(s): ${dlcAppDepots.keys}")
@@ -2727,21 +2754,25 @@ class SteamService : Service(), IChallengeUrlChanged {
                 notifyDownloadStarted(appId)
                 instance?.notifierOrNull?.trackDownload(di, getAppInfoOf(appId)?.name.orEmpty(), NotificationHelper.NOTIFICATION_ID_STEAM)
 
+                GameDownloadService.registerDownload(GameSource.STEAM, appId.toString(), di)
+
                 val downloadJob = instance!!.scope.launch {
+                    val mutationLease = GameLocks.tryAcquire(appId.toString())
+                    if (mutationLease == null) {
+                        di.updateStatusMessage("Game files are busy; finish the current fix or restore first")
+                        removeDownloadJob(appId)
+                        GameDownloadService.finishDownloadAttempt(instance!!.applicationContext, GameSource.STEAM, appId.toString(), di)
+                        return@launch
+                    }
                     try {
+                        GameDownloadService.awaitDownloadSlot(instance!!.applicationContext, GameSource.STEAM, appId.toString(), di)
+                        ExIntegration.pin(appId)
                         // Get licenses from database
                         val licenses = getLicensesFromDb()
-                        if (licenses.isEmpty()) {
+                        if (licenses.isEmpty() && ExIntegration.bundle(appId) == null) {
                             Timber.w("No licenses available for download")
                             return@launch
                         }
-
-                        // Register with centralized queue and auto-pause other downloads
-                        GameDownloadService.registerDownload(
-                            gameSource = GameSource.STEAM,
-                            gameId = appId.toString(),
-                            downloadInfo = di
-                        )
 
                         // All Steam bytes are moved by the Rust engine in libgndownload.so via
                         // GameDownloadService; JavaSteam stays the CM client (keys/codes/servers).
@@ -2769,6 +2800,7 @@ class SteamService : Service(), IChallengeUrlChanged {
 
                         Timber.i("Downloading game to " + defaultAppInstallPath)
 
+                        ExIntegration.journal(instance!!).markUpdatesStale(appId.toString())
                         val outcome = GameDownloadService.downloadSteamApp(
                             appId = appId,
                             selectedDepots = selectedDepots,
@@ -2786,8 +2818,9 @@ class SteamService : Service(), IChallengeUrlChanged {
                             parentScope = this,
                         )
 
+                        ExIntegration.completePin(appId)
                         // Transfer is complete - unregister from GameDownloadService
-                        GameDownloadService.unregisterDownload(instance?.applicationContext!!, GameSource.STEAM, appId.toString())
+                        GameDownloadService.unregisterDownload(instance?.applicationContext!!, GameSource.STEAM, appId.toString(), di)
 
                         val appConfig = getAppInfoOf(appId)?.config
                         if (appConfig?.steamControllerTemplateIndex == 1) {
@@ -2971,6 +3004,7 @@ class SteamService : Service(), IChallengeUrlChanged {
                         throw e
                     } catch (e: Exception) {
                         Timber.e(e, "Download failed for app $appId")
+                        di.updateStatusMessage(e.message ?: "Download failed")
                         di.persistProgressSnapshot()
                         // Mark all depots as failed
                         selectedDepots.keys.sorted().forEachIndexed { idx, _ ->
@@ -2978,9 +3012,15 @@ class SteamService : Service(), IChallengeUrlChanged {
                             di.setProgress(1f, idx)
                         }
                         removeDownloadJob(appId)
+                    } finally {
+                        mutationLease.close()
+                        GameDownloadService.finishDownloadAttempt(instance!!.applicationContext, GameSource.STEAM, appId.toString(), di)
                     }
                 }
                 downloadJob.invokeOnCompletion { throwable ->
+                    instance?.applicationContext?.let { context ->
+                        GameDownloadService.finishDownloadAttempt(context, GameSource.STEAM, appId.toString(), di)
+                    }
                     // safety net for paths the inline removeDownloadJob doesn't cover:
                     // early `return@launch` on empty licenses, exceptions before the catch
                     // handlers, and cancellations thrown out of suspension points.
@@ -3188,6 +3228,9 @@ class SteamService : Service(), IChallengeUrlChanged {
             isOffline: Boolean = false,
             onProgress: ((message: String, progress: Float) -> Unit)? = null,
         ): Deferred<PostSyncInfo> = parentScope.asyncIsolated {
+            if (app.gamenative.ex.tools.ProviderCloudPolicy.localSavesOnly(appId)) {
+                return@asyncIsolated PostSyncInfo(SyncResult.UpToDate)
+            }
             if (isOffline || !isConnected) {
                 return@asyncIsolated PostSyncInfo(SyncResult.UpToDate)
             }
@@ -3340,6 +3383,7 @@ class SteamService : Service(), IChallengeUrlChanged {
 
         suspend fun closeApp(context: Context, appId: Int, isOffline: Boolean, prefixToPath: (String) -> String) = withContext(Dispatchers.IO) {
             async {
+                if (app.gamenative.ex.tools.ProviderCloudPolicy.localSavesOnly(appId)) return@async
                 if (isOffline || !isConnected) {
                     instance?.addPendingSyncApp(appId)
                     return@async
@@ -3565,6 +3609,8 @@ class SteamService : Service(), IChallengeUrlChanged {
         }
 
         suspend fun startLoginWithQr() = withContext(Dispatchers.IO) {
+            val generation = qrSessionGeneration.incrementAndGet()
+            fun ownsSession() = qrSessionGeneration.get() == generation
             try {
                 Timber.i("Logging in via QR.")
 
@@ -3586,49 +3632,36 @@ class SteamService : Service(), IChallengeUrlChanged {
                     }
 
                     val authSession = steamClient.authentication.beginAuthSessionViaQR(authDetails).await()
+                    if (!ownsSession()) return@withContext
 
                     // Steam will periodically refresh the challenge url, this callback allows you to draw a new qr code.
-                    authSession.challengeUrlChanged = service
+                    authSession.challengeUrlChanged = IChallengeUrlChanged { session ->
+                        if (ownsSession() && isWaitingForQRAuth) service.onChanged(session)
+                    }
 
                     val qrEvent = SteamEvent.QrChallengeReceived(authSession.challengeUrl)
                     PluviaApp.events.emit(qrEvent)
 
-                    Timber.d("PollingInterval: ${authSession.pollingInterval.toLong()}")
+                    Timber.d("Steam QR poll interval: %s seconds", authSession.pollingInterval)
+                    val authPollResult = pollSteamQrApproval(
+                        intervalSeconds = authSession.pollingInterval,
+                        shouldContinue = { ownsSession() && isWaitingForQRAuth && instance === service },
+                        isConnected = { isConnected && steamClient.isConnected },
+                        poll = {
+                            val started = android.os.SystemClock.elapsedRealtime()
+                            val result = authSession.pollAuthSessionStatus().await()
+                            // Record timing/status only, never challenge URLs or tokens.
+                            Timber.d("Steam QR poll completed: approved=%s elapsedMs=%d",
+                                result != null, android.os.SystemClock.elapsedRealtime() - started)
+                            result
+                        },
+                    )
 
-                    var authPollResult: AuthPollResult? = null
-
-                    while (isWaitingForQRAuth && authPollResult == null) {
-                        try {
-                            authPollResult = authSession.pollAuthSessionStatus().await()
-                        } catch (e: Exception) {
-                            Timber.e(e, "Poll auth session status error")
-                            throw e
-                        }
-
-                        // Sensitive info, only print in DEBUG build.
-//                        if (BuildConfig.DEBUG && authPollResult != null) {
-//                            Timber.d(
-//                                "AccessToken: %s\nAccountName: %s\nRefreshToken: %s\nNewGuardData: %s",
-//                                authPollResult.accessToken,
-//                                authPollResult.accountName,
-//                                authPollResult.refreshToken,
-//                                authPollResult.newGuardData ?: "No new guard data",
-//                            )
-//                        }
-
-                        delay(authSession.pollingInterval.toLong())
-                    }
-
+                    if (!ownsSession() || authPollResult == null) return@withContext
                     isWaitingForQRAuth = false
 
-                    val event = SteamEvent.QrAuthEnded(authPollResult != null)
+                    val event = SteamEvent.QrAuthEnded(success = true)
                     PluviaApp.events.emit(event)
-
-                    // there is a chance qr got cancelled and there is no authPollResult
-                    if (authPollResult == null) {
-                        Timber.e("Got no auth poll result")
-                        throw Exception("Got no auth poll result")
-                    }
 
                     login(
                         clientId = authSession.clientID,
@@ -3643,6 +3676,9 @@ class SteamService : Service(), IChallengeUrlChanged {
                     PluviaApp.events.emit(event)
                 }
             } catch (e: Exception) {
+                ensureActive()
+                if (!ownsSession()) return@withContext
+                isWaitingForQRAuth = false
                 Timber.e(e, "QR failed")
 
                 val message = when (e) {
@@ -3659,6 +3695,7 @@ class SteamService : Service(), IChallengeUrlChanged {
         fun stopLoginWithQr() {
             Timber.i("Stopping QR polling")
 
+            qrSessionGeneration.incrementAndGet()
             isWaitingForQRAuth = false
         }
 
@@ -4673,8 +4710,8 @@ class SteamService : Service(), IChallengeUrlChanged {
 
         when (callback.result) {
             EResult.TryAnotherCM -> {
-                _loginResult = LoginResult.Failed
                 reconnect()
+                return
             }
 
             EResult.OK -> {
@@ -5196,9 +5233,7 @@ class SteamService : Service(), IChallengeUrlChanged {
 
     override fun onChanged(qrAuthSession: QrAuthSession?) {
         qrAuthSession?.let { qr ->
-            if (!BuildConfig.DEBUG) {
-                Timber.d("QR code changed -> ${qr.challengeUrl}")
-            }
+            Timber.d("Steam QR challenge updated")
 
             val event = SteamEvent.QrChallengeReceived(qr.challengeUrl)
             PluviaApp.events.emit(event)

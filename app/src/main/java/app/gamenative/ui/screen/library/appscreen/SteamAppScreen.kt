@@ -1273,7 +1273,10 @@ class SteamAppScreen : BaseAppScreen() {
                         showDeletingDialog = true
                         CoroutineScope(Dispatchers.IO).launch {
                             try {
-                                SteamService.deleteApp(gameId)
+                                if (!SteamService.deleteApp(gameId)) {
+                                    SnackbarManager.show("Game files are busy; wait for the current operation to stop and try again")
+                                    return@launch
+                                }
                                 DownloadService.invalidateCache()
                                 PluviaApp.events.emit(AndroidEvent.LibraryInstallStatusChanged(gameId, GameSource.STEAM))
                             } finally {
@@ -1418,7 +1421,7 @@ class SteamAppScreen : BaseAppScreen() {
                                     if (success) {
                                         cleanupNexusModsForApp(context, libraryItem, gameRootDir)
                                     }
-                                    withContext(Dispatchers.Main) {
+                                    if (success) withContext(Dispatchers.Main) {
                                         ContainerUtils.deleteContainer(context, libraryItem.appId)
                                     }
                                     withContext(Dispatchers.Main) {

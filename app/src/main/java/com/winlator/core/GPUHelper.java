@@ -23,7 +23,8 @@ public abstract class GPUHelper {
     public static int VK_API_VERSION_1_3 = vkMakeVersion(1, 3, 0);
 
     static {
-        System.loadLibrary("winlator_11");
+        // Build from gpu_helper.c; winlator_11 ships an older, unsafe Vulkan probe.
+        System.loadLibrary("gamenative_gpu");
     }
 
     private static final Executor io =
@@ -36,7 +37,13 @@ public abstract class GPUHelper {
     // Note: Removed @CriticalNative to allow proper JNI error handling and logging
     // in the native implementation. Performance is not impacted since this is
     // called asynchronously on a background thread.
-    public static native int vkGetApiVersion();
+    public static int vkGetApiVersion() {
+        return queryApiVersion();
+    }
+
+    // Distinct JNI names prevent binding to the older symbols if another class
+    // has already loaded winlator_11 into this class loader.
+    private static native int queryApiVersion();
 
     public static int vkGetApiVersionSafe() {
         try {
@@ -47,7 +54,11 @@ public abstract class GPUHelper {
         }
     }
 
-    public static native String[] vkGetDeviceExtensions();
+    public static String[] vkGetDeviceExtensions() {
+        return queryDeviceExtensions();
+    }
+
+    private static native String[] queryDeviceExtensions();
 
     public static int vkVersionPatch(){
         try {
