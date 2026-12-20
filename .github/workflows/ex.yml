@@ -1,0 +1,180 @@
+name: GameNative-Ex
+on:
+  push:
+    branches: [master]
+  schedule:
+    - cron: '23 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      stable:
+        description: Publish this revision as a stable release
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+concurrency:
+  group: ex-master
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    if: github.repository == 'Arc293/GameNative-Ex' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      sha: ${{ steps.plan.outputs.sha }}
+      sync: ${{ steps.plan.outputs.sync }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          filter: blob:none
+          fetch-depth: 0
+      - id: plan
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+            git fetch --no-tags --filter=blob:none https://github.com/utkarshdalal/GameNative.git refs/heads/master
+            upstream=$(git rev-parse FETCH_HEAD)
+            if git merge-base --is-ancestor "$upstream" HEAD; then exit 0; fi
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git merge --no-ff --no-edit "$upstream" || {
+              git diff --name-only --diff-filter=U >> "$GITHUB_STEP_SUMMARY"
+              echo "::error::Resolve upstream conflicts manually. master is unchanged."
+              exit 1
+            }
+            git diff --quiet "$GITHUB_SHA" HEAD -- .github/workflows || {
+              echo "::error::Upstream workflow changes require review"
+              exit 1
+            }
+            git push origin HEAD:refs/heads/ex-sync-$GITHUB_RUN_ID
+            echo sync=true >> "$GITHUB_OUTPUT"
+          fi
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  tests:
+    needs: plan
+    if: needs.plan.outputs.sha != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - run: git submodule update --init --recursive iq80-leveldb/upstream snappy-java/upstream
+      - run: ./gradlew --max-workers=2 :app:testModernDebugUnitTest --tests 'app.gamenative.ex.*' --tests 'app.gamenative.service.download.*' --tests '*GamepadEnvironmentTest' --tests '*SteamQrAuthPollerTest' --stacktrace
+
+  native:
+    needs: plan
+    if: needs.plan.outputs.sha != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+      - run: cargo test --locked --release --manifest-path app/src/main/cpp/gn-download/rust/Cargo.toml
+
+  apk:
+    needs: plan
+    if: needs.plan.outputs.sha != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - run: git submodule update --init --recursive iq80-leveldb/upstream snappy-java/upstream
+      - name: Rebuild native libraries
+        run: |
+          set -euo pipefail
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.3.13750724"
+          if [[ ! -d "$ANDROID_NDK_HOME" ]]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'ndk;27.3.13750724'
+          fi
+          rustup target add aarch64-linux-android armv7-linux-androideabi
+          bash tools/build-gpu-helper.sh --tests
+          git clone --depth 1 --branch release-2.30.12 https://github.com/libsdl-org/SDL.git "$RUNNER_TEMP/sdl"
+          mkdir -p app/src/main/cpp/third_party
+          ln -s "$RUNNER_TEMP/sdl/include" app/src/main/cpp/third_party/SDL2
+          cmake -S app/src/main/cpp/evshim -B "$RUNNER_TEMP/shim" -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-26 -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$RUNNER_TEMP/shim"
+          cp "$RUNNER_TEMP/shim/libevshim.so" app/src/main/jniLibs/arm64-v8a/
+          bash tools/build-gn-download.sh
+      - run: ./gradlew --max-workers=2 :app:assembleModernRelease -PexVersionCode=$((10000+GITHUB_RUN_NUMBER)) -PexBuild="$GITHUB_RUN_NUMBER"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: modern
+          path: app/build/outputs/apk/modern/release/*.apk
+          if-no-files-found: error
+          retention-days: 7
+
+  promote:
+    needs: [plan, tests, native, apk]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      ready: ${{ steps.check.outputs.ready }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ needs.plan.outputs.sha }}
+          SYNC: ${{ needs.plan.outputs.sync }}
+        run: |
+          set -euo pipefail
+          ref="repos/$GITHUB_REPOSITORY/git/refs/heads/master"
+          [[ "$(gh api "$ref" --jq .object.sha)" == "$GITHUB_SHA" ]]
+          if [[ "$SYNC" == true ]]; then
+            gh api -X PATCH "$ref" -f sha="$TARGET" -F force=false
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/ex-sync-$GITHUB_RUN_ID"
+          fi
+          echo ready=true >> "$GITHUB_OUTPUT"
+
+  publish:
+    needs: [plan, promote]
+    if: needs.promote.outputs.ready == 'true' && vars.EX_RELEASES == 'enabled'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: modern
+      - name: Sign and verify APK
+        env:
+          KEYSTORE: ${{ secrets.EX_KEYSTORE }}
+          PASSWORD: ${{ secrets.EX_PASSWORD }}
+          ALIAS: ${{ secrets.EX_ALIAS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          key="$RUNNER_TEMP/signing.jks"
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$KEYSTORE" | base64 -d > "$key"
+          signer=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
+          "$signer" sign --ks "$key" --ks-key-alias "$ALIAS" --ks-pass env:PASSWORD --key-pass env:PASSWORD --out GameNative-Ex.apk app*.apk
+          "$signer" verify --print-certs GameNative-Ex.apk
+          sha256sum GameNative-Ex.apk > SHA256SUMS
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ needs.plan.outputs.sha }}
+          STABLE: ${{ inputs.stable }}
+        run: |
+          flags=(--prerelease)
+          if [[ "$STABLE" == true ]]; then flags=(--latest); fi
+          gh release create "ex-$GITHUB_RUN_NUMBER" GameNative-Ex.apk SHA256SUMS --repo "$GITHUB_REPOSITORY" --target "$TARGET" --title "GameNative-Ex $GITHUB_RUN_NUMBER" --generate-notes "${flags[@]}"
