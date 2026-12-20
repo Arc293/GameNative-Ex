@@ -66,4 +66,3 @@ fn supplied_manifest_is_promoted_only_after_successful_install() {
     assert_eq!(fs::read(&path).unwrap(), raw);
     let _ = fs::remove_dir_all(dir);
 }
-

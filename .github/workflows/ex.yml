@@ -15,7 +15,7 @@ permissions:
   contents: read
 concurrency:
   group: ex-master
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'push' }}
 
 jobs:
   plan:
@@ -28,13 +28,17 @@ jobs:
       sync: ${{ steps.plan.outputs.sync }}
     steps:
       - uses: actions/checkout@v4
+        if: github.event_name == 'schedule'
         with:
           filter: blob:none
           fetch-depth: 0
       - id: plan
         run: |
           set -euo pipefail
-          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+          if [[ "$GITHUB_EVENT_NAME" != schedule ]]; then
+            echo "sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+            exit 0
+          else
             git fetch --no-tags --filter=blob:none https://github.com/utkarshdalal/GameNative.git refs/heads/master
             upstream=$(git rev-parse FETCH_HEAD)
             if git merge-base --is-ancestor "$upstream" HEAD; then exit 0; fi
@@ -68,6 +72,7 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      - run: touch local.properties
       - run: git submodule update --init --recursive iq80-leveldb/upstream snappy-java/upstream
       - run: ./gradlew --max-workers=2 :app:testModernDebugUnitTest --tests 'app.gamenative.ex.*' --tests 'app.gamenative.service.download.*' --tests '*GamepadEnvironmentTest' --tests '*SteamQrAuthPollerTest' --stacktrace
 
@@ -97,6 +102,7 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      - run: touch local.properties
       - run: git submodule update --init --recursive iq80-leveldb/upstream snappy-java/upstream
       - name: Rebuild native libraries
         run: |

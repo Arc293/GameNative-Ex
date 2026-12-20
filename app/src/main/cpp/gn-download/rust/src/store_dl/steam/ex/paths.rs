@@ -169,4 +169,3 @@ pub fn preflight_exact_destination(manifest: &ContentManifest, root: &str) -> Re
     }
     Ok(())
 }
-

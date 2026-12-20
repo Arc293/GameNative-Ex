@@ -837,8 +837,12 @@ pub fn plan_depot_write_with_policy(
             }
         }
         let path = join_target_path(target_dir, &rel);
-        validate_write_path(target_dir, &rel, !file.linktarget.is_empty())
-            .map_err(DepotWriteResult::fail)?;
+        // Exact exports reject existing links during planning. Normal installs instead
+        // check containment at mutation time and can safely replace stale links.
+        if filename_policy == FilenamePolicy::Exact {
+            validate_write_path(target_dir, &rel, !file.linktarget.is_empty())
+                .map_err(DepotWriteResult::fail)?;
+        }
         // Never write through a symlink installed by this manifest, regardless of entry order.
         for parent in Path::new(&rel).ancestors().skip(1) {
             if links.contains_key(&path_key(&parent.to_string_lossy())) {

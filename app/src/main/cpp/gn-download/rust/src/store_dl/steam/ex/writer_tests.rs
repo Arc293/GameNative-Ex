@@ -125,7 +125,8 @@ fn existing_symlink_parent_cannot_escape_root() {
     manifest.files.push(crate::store_dl::steam::content_manifest::FileMapping {
         filename: "escape/file".into(), ..Default::default()
     });
-    assert!(plan_depot_write(&manifest, &[0; 32], 1, dir.to_str().unwrap(), 1).is_err());
+    assert!(plan_depot_write_with_policy(
+        &manifest, &[0; 32], 1, dir.to_str().unwrap(), 1, FilenamePolicy::Exact,
+    ).is_err());
     fs::remove_dir_all(dir).unwrap();
 }
-

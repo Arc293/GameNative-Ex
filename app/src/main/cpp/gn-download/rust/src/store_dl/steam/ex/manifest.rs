@@ -22,4 +22,3 @@ pub(super) fn supplied_manifest(
     }
     Ok(Some((raw, parsed)))
 }
-
