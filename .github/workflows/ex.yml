@@ -113,12 +113,7 @@ jobs:
           fi
           rustup target add aarch64-linux-android armv7-linux-androideabi
           bash tools/build-gpu-helper.sh --tests
-          git clone --depth 1 --branch release-2.30.12 https://github.com/libsdl-org/SDL.git "$RUNNER_TEMP/sdl"
-          mkdir -p app/src/main/cpp/third_party
-          ln -s "$RUNNER_TEMP/sdl/include" app/src/main/cpp/third_party/SDL2
-          cmake -S app/src/main/cpp/evshim -B "$RUNNER_TEMP/shim" -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-26 -DCMAKE_BUILD_TYPE=Release
-          cmake --build "$RUNNER_TEMP/shim"
-          cp "$RUNNER_TEMP/shim/libevshim.so" app/src/main/jniLibs/arm64-v8a/
+          bash tools/build-ex-gamepad.sh
           bash tools/build-gn-download.sh
       - run: ./gradlew --max-workers=2 :app:assembleModernRelease -PexVersionCode=$((10000+GITHUB_RUN_NUMBER)) -PexBuild="$GITHUB_RUN_NUMBER"
       - uses: actions/upload-artifact@v4

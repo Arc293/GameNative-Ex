@@ -1,6 +1,6 @@
 # GameNative-Ex upstream merge preview
 
-The local tree is still based on GameNative `c78519cd9ab25f48f42b1528bd9b027f5c468403`. The preview used [master at 23668e64](https://github.com/utkarshdalal/GameNative/commit/23668e641d0e938b20eebbb056678c0da32d30fd) for both runs. No upstream changes were applied.
+The pre-merge snapshot was based on GameNative `c78519cd9ab25f48f42b1528bd9b027f5c468403`. The preview used [master at 23668e64](https://github.com/utkarshdalal/GameNative/commit/23668e641d0e938b20eebbb056678c0da32d30fd) for both runs. The subsequent full merge in `2ad37d6b` resolved these 19 regions plus one Java conflict in `BionicProgramLauncherComponent.java` outside the original preview. Refer to the [Actions runs](https://github.com/Arc293/GameNative-Ex/actions) for post-merge validation.
 
 Each run used Git's three-way file merge on the same 47 locally modified upstream paths covering Kotlin, Gradle scripts, the Android manifest, localized strings, the Rust downloader and its build script. Counts are text conflict regions. This check excludes repository-level renames, new-file collisions, submodules and binary assets. An automatic text merge can still introduce incompatible APIs.
 
@@ -38,6 +38,6 @@ The feature package is `app.gamenative.ex`. The library and launch hooks live in
 
 Keep the existing Android application ID, storage paths, preference keys, keystore alias, installation fallback directory and ownership marker compatible across upgrades. New shortcuts use `gamenative-ex://run`. The old URI scheme is accepted for existing shortcuts.
 
-## Validation
+## Pre-merge validation
 
 The Kotlin parser accepted 1,135 files. All 15 standalone DownloadQueueSlots and DownloadWorkerBudget tests passed. The manifest and localized string XML parsed, with all 30 application and login labels set to GameNative-Ex. Full Android compilation, device tests and Rust tests remain unverified.

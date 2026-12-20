@@ -4,6 +4,8 @@ An integrated GameNative fork with Hubcap manifest imports and explicit game-fil
 
 Android package: `app.gamenative.steamidra`. Source namespace and JNI names remain `app.gamenative`. This is a separate installation from upstream GameNative, with separate app data. The upstream documentation below describes the inherited features; upstream download links do **not** distribute this fork.
 
+[Ex builds and checks](https://github.com/Arc293/GameNative-Ex/actions/workflows/ex.yml) · [Signed releases](https://github.com/Arc293/GameNative-Ex/releases) · [Sync and signing guide](docs/ex-releases.md)
+
 ## Getting started
 
 1. Install the built APK on an ARM64 Android device (Android 10 or later for the modern flavor). Complete GameNative's runtime setup and sign in to Steam.
@@ -50,9 +52,12 @@ Parallel downloads are configurable from 1–4 games and share a bounded worker 
 Use JDK 17, Android SDK 36, NDK `27.3.13750724`, and Rust with Android targets. Set `ANDROID_NDK_HOME` and configure `sdk.dir` in local.properties (or `ANDROID_HOME`). The native downloader must be rebuilt when its Rust source changes:
 
 ```sh
+git submodule update --init --recursive iq80-leveldb/upstream snappy-java/upstream
+touch local.properties
 rustup target add aarch64-linux-android armv7-linux-androideabi
 bash tools/build-gn-download.sh
 bash tools/build-gpu-helper.sh
+bash tools/build-ex-gamepad.sh
 ./gradlew :app:assembleModernDebug
 ./gradlew :app:testModernDebugUnitTest --tests 'app.gamenative.ex.*' --tests 'app.gamenative.service.download.*'
 cargo test --locked --release --manifest-path app/src/main/cpp/gn-download/rust/Cargo.toml
@@ -90,7 +95,7 @@ Upstream updates are maintainable but cannot be guaranteed conflict-free. Most a
 
 Keep fork changes committed in focused patches. Fetch upstream and merge its `master` into a temporary integration branch, resolve source conflicts, rebuild the native downloader and GPU probe with `tools/build-gn-download.sh` and `tools/build-gpu-helper.sh`, and run the JVM, Rust, and Android instrumentation suites above before updating the maintained fork branch. Resolve native-library conflicts by rebuilding the merged source, not by choosing one side's `.so` files. Also smoke-test every store's download queue and the game launch/exit lifecycle: a clean textual merge alone does not establish compatibility. Keep this fork's application ID and release feed separate from upstream.
 
-Based on [GameNative](https://github.com/utkarshdalal/GameNative) at `c78519cd9ab25f48f42b1528bd9b027f5c468403`, with workflows inspired by [SFF](https://github.com/drappula/SFF). Existing GPL licensing and upstream attribution are retained.
+Merged [GameNative 1.4.2](https://github.com/utkarshdalal/GameNative/commit/23668e641d0e938b20eebbb056678c0da32d30fd) from the original base `c78519cd9ab25f48f42b1528bd9b027f5c468403`, with workflows inspired by [SFF](https://github.com/drappula/SFF). Existing GPL licensing and upstream attribution are retained.
 
 ---
 
