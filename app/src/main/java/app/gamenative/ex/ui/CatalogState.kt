@@ -9,7 +9,6 @@ data class CatalogState(
     val total: Int = 0,
     val query: String = "",
     val showOtherEntries: Boolean = false,
-    val hasKey: Boolean = false,
     val quota: String = "",
     val busy: String? = null,
     val message: String? = null,

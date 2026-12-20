@@ -13,6 +13,29 @@ class HubcapClientTest {
     private lateinit var client: HubcapClient
     @Before fun setup() { server = MockWebServer(); server.start(); client = HubcapClient(server.url("/api/v1/")) }
     @After fun close() { server.shutdown() }
+    @Test fun acceptsServerExpiryAliasesAndFormats() = runBlocking {
+        for (body in listOf(
+            """{"token_expires_at":1800000000}""",
+            """{"expires_at":"1800000000000"}""",
+            """{"api_key_expires_at":"2027-01-15T08:00:00Z"}""",
+        )) {
+            server.enqueue(MockResponse().setBody(body))
+            assertEquals(1_800_000_000_000L, client.stats("test").expiresAtMillis)
+        }
+        server.enqueue(MockResponse().setBody("""{"expires_at":"unknown"}"""))
+        assertNull(client.stats("test").expiresAtMillis)
+    }
+
+    @Test fun catalogAndManifestRejectionsAreDistinctFromQuotaErrors() = runBlocking {
+        server.enqueue(MockResponse().setResponseCode(403))
+        assertTrue(runCatching { client.library("key", 1, 0, null) }.exceptionOrNull() is HubcapAuthException)
+        server.enqueue(MockResponse().setResponseCode(401))
+        assertTrue(runCatching { client.manifest("key", 1) }.exceptionOrNull() is HubcapAuthException)
+        server.enqueue(MockResponse().setResponseCode(429))
+        val error = runCatching { client.stats("key") }.exceptionOrNull()
+        assertTrue(error is HubcapException && error !is HubcapAuthException)
+    }
+
     @Test fun retainsCatalogTypeParentAndObjectPlatforms() = runBlocking {
         server.enqueue(MockResponse().setBody("""{"games":[{"appid":20,"name":"Expansion","app_type":"DLC","parent_appid":"10","platforms":{"windows":true,"mac":false}}],"total_count":1}"""))
         val game = client.library("test-key",40,0,null).games.single()

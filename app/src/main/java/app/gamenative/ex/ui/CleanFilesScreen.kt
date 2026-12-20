@@ -30,6 +30,8 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import app.gamenative.R
+import app.gamenative.ex.hubcap.HubcapRepository
+import app.gamenative.ex.hubcap.TokenStatus
 import app.gamenative.ex.clean.*
 import app.gamenative.ui.components.getPathFromTreeUri
 import java.io.File
@@ -53,6 +55,7 @@ fun CleanFilesScreen(
     initialGame: CleanGame? = null,
     initialSource: CleanSource = CleanSource.STEAM,
     model: CleanFilesViewModel = viewModel(),
+    onTokenUpdated: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val state by model.state.collectAsStateWithLifecycle()
@@ -94,6 +97,12 @@ fun CleanFilesScreen(
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 CleanSource.entries.forEach { source -> FilterChip(selected = state.source == source, onClick = { model.source(source) }, enabled = !state.starting, label = { Text(if (source == CleanSource.STEAM) "Steam account" else "Hubcap") }) }
             }
+        }
+        if (state.source == CleanSource.HUBCAP) item {
+            val hubcap = remember(context) { HubcapRepository.get(context) }
+            val token by hubcap.tokenStatus.collectAsStateWithLifecycle()
+            LaunchedEffect(hubcap) { if (token == TokenStatus.Checking) hubcap.checkTokenStatus() }
+            HubcapConnection(token, locked, onTokenUpdated)
         }
         item { Text(if (state.source == CleanSource.HUBCAP) "Saved bundles are reused. Fetching or refreshing missing manifests may use Hubcap quota; each fetch requires your action." else "Uses your signed-in Steam account and its available depots.", style = MaterialTheme.typography.bodySmall) }
         item {

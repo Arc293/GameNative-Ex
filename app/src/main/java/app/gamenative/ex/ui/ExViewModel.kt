@@ -7,6 +7,8 @@ import app.gamenative.ex.ExIntegration
 import app.gamenative.ex.hubcap.HubcapGame
 import app.gamenative.ex.hubcap.HubcapRepository
 import app.gamenative.ex.hubcap.SteamCatalogMetadata
+import app.gamenative.ex.hubcap.TokenStatus
+import app.gamenative.ex.hubcap.at
 import app.gamenative.service.SteamService
 import app.gamenative.enums.AppType
 import java.io.File
@@ -21,6 +23,7 @@ import kotlinx.coroutines.withContext
 
 class ExViewModel(application: Application) : AndroidViewModel(application) {
     private val repository = HubcapRepository.get(application)
+    internal val tokenStatus = repository.tokenStatus
     val registrations = repository.registrations
     private val uiPreferences = application.getSharedPreferences("steamidra-ui", 0)
     private val metadata = SteamCatalogMetadata(File(application.cacheDir, "steamidra-catalog-metadata.json"))
@@ -30,8 +33,8 @@ class ExViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         run("Checking Hubcap setup") {
-            mutableState.update { it.copy(hasKey = !repository.getApiKey().isNullOrBlank()) }
-            if (state.value.hasKey) loadPage("", 0)
+            repository.checkTokenStatus()
+            if (tokenStatus.value.at(System.currentTimeMillis()) is TokenStatus.Active) loadPage("", 0)
         }
     }
 
@@ -85,12 +88,17 @@ class ExViewModel(application: Application) : AndroidViewModel(application) {
 
     fun search(query: String) = run("Loading catalog") { loadPage(query, 0) }
     fun page(offset: Int) = run("Loading catalog") { loadPage(state.value.query, offset.coerceAtLeast(0)) }
-    fun saveKey(key: String) = run("Saving encrypted API key") {
-        if (key.isNotBlank()) repository.validateApiKey(key.trim())
-        repository.saveApiKey(key.trim())
-        mutableState.update { it.copy(hasKey = key.isNotBlank(), message = "API key saved", games = emptyList(), total = 0, quota = "") }
-        if (key.isNotBlank()) loadPage("", 0)
+    fun clearKey() = run("Clearing Hubcap key") {
+        repository.clearApiKey()
+        mutableState.update { CatalogState(showOtherEntries = it.showOtherEntries, message = "API key cleared") }
     }
+
+    fun tokenUpdated() = run("Refreshing catalog") {
+        val query = state.value.query
+        mutableState.update { it.copy(games = emptyList(), total = 0, offset = 0, quota = "", message = "Hubcap key verified and saved") }
+        loadPage(query, 0)
+    }
+
     fun quota() = run("Checking Hubcap quota") {
         val quota = repository.stats()
         mutableState.update {

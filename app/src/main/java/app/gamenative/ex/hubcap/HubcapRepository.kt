@@ -23,7 +23,6 @@ class HubcapRepository private constructor(context: Context) {
     private val bundles = File(root, "bundles").apply { check(mkdirs() || isDirectory) }
     private val database = Room.databaseBuilder(context.applicationContext, HubcapDatabase::class.java, File(root, "registrations.db").absolutePath).build()
     private val dao = database.registrations()
-    private val keyStore = HubcapKeyStore(File(root, "api-key.enc"))
     private val client = HubcapClient()
     private val changes = Mutex()
     private val validatedBundles = ConcurrentHashMap<Int, ManifestBundle>()
@@ -34,13 +33,36 @@ class HubcapRepository private constructor(context: Context) {
         rows.map { HubcapRegistration(it.app.appId, it.app.name, it.app.registeredAt, it.depots.size, it.app.buildId) }
     }.distinctUntilChanged()
 
-    suspend fun getApiKey(): String? = withContext(Dispatchers.IO) { keyStore.read() }
-    suspend fun saveApiKey(key: String): Unit = withContext(Dispatchers.IO) { keyStore.save(key) }
-    suspend fun validateApiKey(key: String): HubcapUserStats = client.stats(key.trim())
-    suspend fun stats(): HubcapUserStats = client.stats(requireKey())
-    suspend fun status(appId: Int): HubcapGameStatus = client.status(requireKey(), appId)
-    suspend fun search(query: String, limit: Int = 50): List<HubcapGame> = client.search(requireKey(), query.trim(), limit)
-    suspend fun getLibrary(limit: Int = 50, offset: Int = 0, search: String? = null): HubcapLibraryPage = client.library(requireKey(), limit, offset, search)
+    private val tokens = HubcapTokens(object : TokenStorage {
+        private val file = File(root, "api-key.enc")
+        private val store = HubcapKeyStore(file)
+        private val timing = context.getSharedPreferences("ex-hubcap-expiry", Context.MODE_PRIVATE)
+        override fun read() = store.read()
+        override fun save(key: String) = store.save(key)
+        override val savedAt get() = file.lastModified()
+        override var serverExpiry: Long?
+            get() = if (timing.getLong("savedAt", -1L) == savedAt && timing.contains("deadline"))
+                timing.getLong("deadline", 0L) else null
+            set(value) {
+                val editor = timing.edit().clear()
+                if (value != null) editor.putLong("savedAt", savedAt).putLong("deadline", value)
+                editor.apply()
+            }
+    }, client::stats)
+
+    internal val tokenStatus = tokens.status
+    internal suspend fun checkTokenStatus() = withContext(Dispatchers.IO) { tokens.check() }
+    internal suspend fun updateAndVerifyApiKey(input: String) = withContext(Dispatchers.IO) { tokens.update(input) }
+    internal suspend fun clearApiKey() = withContext(Dispatchers.IO) { tokens.clear() }
+    suspend fun stats(): HubcapUserStats = withContext(Dispatchers.IO) { tokens.stats() }
+    suspend fun status(appId: Int): HubcapGameStatus = withContext(Dispatchers.IO) {
+        tokens.request { client.status(it, appId) }
+    }
+    suspend fun search(query: String, limit: Int = 50): List<HubcapGame> = withContext(Dispatchers.IO) {
+        tokens.request { client.search(it, query.trim(), limit) }
+    }
+    suspend fun getLibrary(limit: Int = 50, offset: Int = 0, search: String? = null): HubcapLibraryPage =
+        withContext(Dispatchers.IO) { tokens.request { client.library(it, limit, offset, search) } }
 
     suspend fun `import`(appId: Int, name: String): ManifestBundle = importGame(appId, name)
 
@@ -67,10 +89,9 @@ class HubcapRepository private constructor(context: Context) {
 
     private suspend fun fetchFreshBundle(appId: Int, name: String): ManifestBundle {
         if (appId <= 0 || name.isBlank() || name.length > 500) throw HubcapException("Invalid game registration")
-        val key = requireKey()
-        val quota = client.stats(key)
+        val quota = tokens.stats()
         if (quota.canMakeRequests == false) throw HubcapException("Hubcap daily request limit reached (${quota.dailyUsage ?: "?"}/${quota.dailyLimit ?: "?"})")
-        val archive = HubcapArchive.read(client.manifest(key, appId))
+        val archive = HubcapArchive.read(tokens.request { client.manifest(it, appId) })
         val luaFiles = archive.filterKeys { it.substringAfterLast('/').endsWith(".lua", ignoreCase = true) }
         if (luaFiles.size != 1) throw HubcapException("Hubcap bundle must contain exactly one Lua metadata file")
         val lua = try { luaFiles.values.single().decodeToString(throwOnInvalidSequence = true) }
@@ -141,7 +162,6 @@ class HubcapRepository private constructor(context: Context) {
         }
     }
 
-    private suspend fun requireKey(): String = getApiKey()?.takeIf { it.isNotBlank() } ?: throw HubcapException("Add your Hubcap API key in Settings")
 
     private fun validateBundle(bundle: ManifestBundle) {
         if (bundle.appId <= 0 || bundle.depots.isEmpty() || bundle.depots.map { it.depotId }.distinct().size != bundle.depots.size) {

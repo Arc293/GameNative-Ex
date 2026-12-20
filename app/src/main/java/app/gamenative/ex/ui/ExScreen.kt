@@ -1,8 +1,7 @@
 package app.gamenative.ex.ui
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.ui.text.input.KeyboardType
+import app.gamenative.ex.hubcap.TokenStatus
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
@@ -40,7 +39,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.Alignment
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -57,7 +55,7 @@ fun ExScreen(
     var tab by rememberSaveable { mutableIntStateOf(if (initialGameId != null) 2 else 0) }
     var gameId by rememberSaveable { mutableStateOf(initialGameId) }
     var query by rememberSaveable { mutableStateOf("") }
-    var key by remember { mutableStateOf("") }
+    val token by model.tokenStatus.collectAsStateWithLifecycle()
     var cleanGame by remember { mutableStateOf<app.gamenative.ex.clean.CleanGame?>(null) }
     var cleanSource by remember { mutableStateOf(app.gamenative.ex.clean.CleanSource.STEAM) }
     var removeId by remember { mutableStateOf<Int?>(null) }
@@ -69,7 +67,9 @@ fun ExScreen(
                 Text("GameNative-Ex", style = MaterialTheme.typography.headlineMedium, color = MaterialTheme.colorScheme.primary)
                 TextButton(onClick = onBack) { Text("Back") }
             }
-            Text("Your catalog. GameNative performance.", style = MaterialTheme.typography.bodyMedium)
+            if (tab == 0 || tab == 3 || (tab == 1 && token is TokenStatus.Expired)) {
+                HubcapConnection(token, busy, model::tokenUpdated)
+            }
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 listOf("Catalog", "Registered", "Tools", "Settings", "Clean files").forEachIndexed { index, label ->
                     FilterChip(selected = tab == index, onClick = { tab = index }, label = { Text(label) })
@@ -85,9 +85,8 @@ fun ExScreen(
             state.message?.let { Text(it, color = MaterialTheme.colorScheme.onSurface, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
             when (tab) {
                 0 -> {
-                    if (!state.hasKey) {
-                        Text("Connect your Hubcap API key to browse and import manifests.")
-                        Button(onClick = { tab = 3 }) { Text("Set up Hubcap") }
+                    if (token == TokenStatus.Missing || token == TokenStatus.Checking) {
+                        if (!busy) Text("Connect to Hubcap to browse and import manifests.")
                     } else {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedTextField(value = query, onValueChange = { query = it }, modifier = Modifier.weight(1f), label = { Text("Game name or Steam app ID") }, singleLine = true)
@@ -143,16 +142,14 @@ fun ExScreen(
                     }
                 }
                 2 -> ExToolsScreen(initialGameId = gameId)
-                4 -> CleanFilesScreen(initialGame = cleanGame, initialSource = cleanSource)
+                4 -> CleanFilesScreen(initialGame = cleanGame, initialSource = cleanSource, onTokenUpdated = model::tokenUpdated)
                 3 -> LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     item { Text("Hubcap connection", style = MaterialTheme.typography.titleLarge) }
-                    item { Text(if (state.hasKey) "API key stored securely on this device." else "Add your Hubcap API key. It is encrypted using Android Keystore.") }
-                    item { OutlinedTextField(value = key, onValueChange = { key = it }, label = { Text("Hubcap API key") }, visualTransformation = PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password), singleLine = true, modifier = Modifier.fillMaxWidth()) }
-                    item {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(onClick = { model.saveKey(key) }, enabled = !busy && key.isNotBlank()) { Text("Save key") }
-                            OutlinedButton(onClick = { model.saveKey("") }, enabled = !busy && state.hasKey) { Text("Clear key") }
-                            TextButton(onClick = model::quota, enabled = !busy && state.hasKey) { Text("Check quota") }
+                    item { Text("Your API key is encrypted with Android Keystore and excluded from settings exports.") }
+                    if (token is TokenStatus.Active || token is TokenStatus.Expired) item {
+                        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(onClick = model::clearKey, enabled = !busy) { Text("Clear key") }
+                            TextButton(onClick = model::quota, enabled = !busy) { Text("Check key & quota") }
                         }
                     }
                     if (state.quota.isNotBlank()) item { Text(state.quota) }

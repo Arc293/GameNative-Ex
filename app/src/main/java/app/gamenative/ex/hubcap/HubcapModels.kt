@@ -4,7 +4,9 @@ import java.io.IOException
 import kotlinx.serialization.Serializable
 
 /** Messages are safe to display and never include credentials or provider response bodies. */
-class HubcapException(message: String, cause: Throwable? = null) : IOException(message, cause)
+open class HubcapException(message: String, cause: Throwable? = null) : IOException(message, cause)
+
+internal class HubcapAuthException : HubcapException("Hubcap API key expired or was rejected. Renew it via Discord.")
 
 data class HubcapGame(
     val appId: Int,
@@ -19,7 +21,7 @@ data class HubcapGame(
 
 data class HubcapLibraryPage(val games: List<HubcapGame>, val total: Int, val offset: Int, val limit: Int)
 data class HubcapGameStatus(val appId: Int, val status: String, val message: String)
-data class HubcapUserStats(val dailyUsage: Long?, val dailyLimit: Long?, val canMakeRequests: Boolean?, val tier: String?)
+data class HubcapUserStats(val dailyUsage: Long?, val dailyLimit: Long?, val canMakeRequests: Boolean?, val tier: String?, val expiresAtMillis: Long? = null)
 data class HubcapRegistration(val appId: Int, val name: String, val registeredAt: Long, val depotCount: Int, val buildId: String?)
 
 /** Secrets and private manifest paths must never be placed in settings exports. */

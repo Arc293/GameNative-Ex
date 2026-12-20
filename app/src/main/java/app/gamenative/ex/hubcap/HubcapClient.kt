@@ -38,8 +38,16 @@ internal class HubcapClient(private val baseUrl: HttpUrl = "https://hubcapmanife
     suspend fun stats(key: String): HubcapUserStats {
         val data = objectJson(key, "user/stats")
         return HubcapUserStats(data["daily_usage"].primitive()?.longOrNull, data["daily_limit"].primitive()?.longOrNull,
-            data["can_make_requests"].primitive()?.booleanOrNull, data["tier"].primitive()?.contentOrNull ?: data["plan"].primitive()?.contentOrNull)
+            data["can_make_requests"].primitive()?.booleanOrNull, data["tier"].primitive()?.contentOrNull ?: data["plan"].primitive()?.contentOrNull,
+            parseExpiryMillis(data))
     }
+
+    private fun parseExpiryMillis(data: JsonObject): Long? =
+        listOf("token_expires_at", "expires_at", "api_key_expires_at").firstNotNullOfOrNull { field ->
+            val raw = data[field].primitive()?.contentOrNull ?: return@firstNotNullOfOrNull null
+            raw.toLongOrNull()?.let { if (it in 0L..9_999_999_999L) it * 1000 else it }
+                ?: runCatching { java.time.Instant.parse(raw).toEpochMilli() }.getOrNull()
+        }
 
     suspend fun status(key: String, appId: Int): HubcapGameStatus {
         require(appId > 0)
@@ -74,8 +82,8 @@ internal class HubcapClient(private val baseUrl: HttpUrl = "https://hubcapmanife
                 override fun onResponse(call: Call, response: Response) {
                     val result = runCatching {
                         response.use {
+                            if (it.code == 401 || it.code == 403) throw HubcapAuthException()
                             if (!it.isSuccessful) throw HubcapException(when (it.code) {
-                                401, 403 -> "Hubcap rejected the API key. Check your key and account access."
                                 404 -> "This title is not available on Hubcap."
                                 429 -> "Hubcap request limit reached. Try again after your quota resets."
                                 in 500..599 -> "Hubcap is temporarily unavailable (HTTP ${it.code})."

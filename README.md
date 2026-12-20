@@ -9,7 +9,7 @@ Android package: `app.gamenative.steamidra`. Source namespace and JNI names rema
 ## Getting started
 
 1. Install the built APK on an ARM64 Android device (Android 10 or later for the modern flavor). Complete GameNative's runtime setup and sign in to Steam.
-2. Open **Ex catalog & tools** from the library menu, then **Settings**, and save a Hubcap API key.
+2. Open **Ex catalog & tools** from the library menu, then **Set up Hubcap → Sign in via Discord**. Copy your Hubcap API key in the browser, return to the app, and tap **Paste → Verify & Save**.
 3. Search **Catalog**, then **Import** or **Import & download**. Choose the installation location through GameNative's storage settings. Registered titles also appear under **Registered** and in the main library.
 4. Use **Refresh** to fetch a newer manifest bundle. A paused or queued download retains its original bundle; finish or remove that download before changing its source. **Verify Files** checks the installed manifest version.
 5. Open a game's **Fixes** panel to preview a tool's file changes, apply it, inspect history, or restore its backup. Downloads, fixes, restores, and running games share a per-game mutation lock.
@@ -17,6 +17,10 @@ Android package: `app.gamenative.steamidra`. Source namespace and JNI names rema
 The catalog hides DLC, soundtracks, tools, software and non-Windows entries by default, using batched public Steam metadata cached for 24 hours. Standalone re-releases remain visible. Exact app-ID searches and **Show DLC and other entries** reveal hidden entries; toggling the filter makes no Hubcap request. Search results favor exact and close title matches within the fetched page. Page counts refer to API entries, so filtered pages can contain fewer visible games. Unknown metadata stays visible when Steam is unavailable.
 
 CrakFiles search and file selection appear before Preview. Download or import a payload, then preview its files before applying. Disabled Preview explains the required next step; progress and errors remain visible at the bottom of Tools.
+
+## Renewing your Hubcap key
+
+The catalog and Ex settings show the remaining time and offer **Renew via Discord** in the final 24 hours. Hubcap’s expiry time takes priority. If it is unavailable, the app estimates seven days from when the key was saved. Rechecking the same key does not restart that timer. Choose **Later** to dismiss a renewal prompt or **Update key** to replace a key early. The current key stays encrypted on the device until a replacement verifies successfully or you select **Clear key**.
 
 ## Manual clean files
 
