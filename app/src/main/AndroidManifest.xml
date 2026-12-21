@@ -114,6 +114,12 @@
                 <data android:scheme="gamenative-ex" android:host="run" />
                 <data android:scheme="steamidra" android:host="run" />
             </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="gamenative" android:host="membership" />
+            </intent-filter>
 
             <!--Allows app window to be resized on Oculus Quest VR headsets-->
             <meta-data

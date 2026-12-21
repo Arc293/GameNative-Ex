@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updatedAt": "2026-12-20",
+  "updatedAt": "2026-12-21",
   "items": {
     "driver": [
       {
@@ -10,9 +10,9 @@
         "variant": "bionic"
       },
       {
-        "id": "Turnip v27.0.0-GN1",
-        "name": "Turnip_v27.0.0-GN1",
-        "url": "https://github.com/GameNative/mesa-turnip/releases/download/v27.0.0-gn1/Turnip_v27.0.0-GN1.zip",
+        "id": "Turnip v27.0.0-GN2",
+        "name": "Turnip_v27.0.0-GN2",
+        "url": "https://github.com/GameNative/mesa-turnip/releases/download/v27.0.0-gn2/Turnip_v27.0.0-GN2.zip",
         "variant": "bionic"
       },
       {

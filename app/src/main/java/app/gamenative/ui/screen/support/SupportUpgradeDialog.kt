@@ -133,18 +133,30 @@ fun SupportUpgradeDialog(
     var guestDeviceCode by rememberSaveable { mutableStateOf("") }
     var guestExpired by remember { mutableStateOf(false) }
 
+    var planAnnounced by remember { mutableStateOf(false) }
+    val announcePlan: () -> Unit = {
+        if (!planAnnounced) {
+            planAnnounced = true
+            SnackbarManager.show(context.getString(R.string.support_plan_active))
+        }
+    }
     val planActive: () -> Unit = {
-        SnackbarManager.show(context.getString(R.string.support_plan_active))
+        announcePlan()
         currentOnPlanChanged()
         currentOnDismiss()
     }
 
-    LaunchedEffect(Unit) {
-        if (reason == SupportApi.REASON_MEMBERSHIP && Membership.isMember()) {
-            SnackbarManager.show(context.getString(R.string.support_plan_active))
+    // The plan can load after this opens (a link at app start), so the check also runs when it arrives.
+    val alreadyMember = reason == SupportApi.REASON_MEMBERSHIP && phase == PHASE_CHOOSE && Membership.isMember()
+    LaunchedEffect(alreadyMember) {
+        if (alreadyMember) {
+            announcePlan()
             currentOnDismiss()
-            return@LaunchedEffect
         }
+    }
+
+    LaunchedEffect(Unit) {
+        if (alreadyMember) return@LaunchedEffect
         if (signedIn && startTier.isEmpty()) {
             val result = AccountApi.fetchAccount()
             if (result is ApiResult.Success) startTier = result.data.tier
