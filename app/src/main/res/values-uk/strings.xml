@@ -1210,10 +1210,10 @@
     <string name="membership_plans_from">Плани від $5/місяць</string>
     <string name="membership_plans_from_priced">Плани від %1$s/місяць</string>
     <plurals name="membership_ai_fixes">
-        <item quantity="one">Відповіді, уточнення та %1$d індивідуальне виправлення на місяць</item>
-        <item quantity="few">Відповіді, уточнення та %1$d індивідуальні виправлення на місяць</item>
-        <item quantity="many">Відповіді, уточнення та %1$d індивідуальних виправлень на місяць</item>
-        <item quantity="other">Відповіді, уточнення та %1$d індивідуального виправлення на місяць</item>
+        <item quantity="one">Відповіді, уточнення, %1$d індивідуальне виправлення на міс.</item>
+        <item quantity="few">Відповіді, уточнення, %1$d індивідуальні виправлення на міс.</item>
+        <item quantity="many">Відповіді, уточнення, %1$d індивідуальних виправлень на міс.</item>
+        <item quantity="other">Відповіді, уточнення, %1$d індивідуального виправлення на міс.</item>
     </plurals>
     <string name="membership_ai_trial_used">Безкоштовний аналіз використано</string>
     <string name="membership_sheet_title">Ваша підписка</string>
@@ -1799,7 +1799,6 @@
     <string name="game_options_help_info">Довідка та інформація</string>
 
     <!-- System Menu -->
-    <string name="press_b_to_close">Натисніть B, щоб закрити</string>
     <string name="menu">Меню</string>
 
     <!-- Gamepad Actions -->
@@ -3635,6 +3634,8 @@
     <string name="html5_optin_install_path_unresolvable">Не вдалося визначити шлях встановлення для опції HTML5.</string>
     <string name="html5_engine_changed">Рушій %1$s оновлено: %2$s → %3$s. Конфігурацію контейнера оновлено.</string>
     <string name="html5_switch_hint">Використовувати HTML5 для кращої продуктивності (бета)</string>
+    <string name="component_update_title">Новіші компоненти · Оновити</string>
+    <string name="component_update_done">Компоненти оновлено.</string>
     <string name="html5_runtime_graphics_alloc_failure">Не вдається виділити графічні ресурси для цієї гри в режимі HTML5. Спробуйте перемкнутися на Wine в налаштуваннях контейнера.</string>
     <string name="library_runtime_label">Середовище</string>
     <string name="library_runtime_value_webview">WebView</string>

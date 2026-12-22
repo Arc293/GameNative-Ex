@@ -1194,7 +1194,7 @@
     <string name="membership_plans_from">方案 $5/月起</string>
     <string name="membership_plans_from_priced">方案 %1$s/月起</string>
     <plurals name="membership_ai_fixes">
-        <item quantity="other">解答、回覆和每月 %1$d 次客製修正</item>
+        <item quantity="other">解答、回覆、每月 %1$d 次客製修正</item>
     </plurals>
     <string name="membership_ai_trial_used">免費分析已使用</string>
     <string name="membership_sheet_title">我的會員</string>
@@ -1767,7 +1767,6 @@
     <string name="game_options_help_info">幫助與資訊</string>
 
     <!-- System Menu -->
-    <string name="press_b_to_close">按 B 關閉</string>
     <string name="menu">選單</string>
 
     <!-- Gamepad Actions -->
@@ -3552,6 +3551,8 @@
     <string name="html5_optin_install_path_unresolvable">HTML5 啟用功能無法解析安裝路徑。</string>
     <string name="html5_engine_changed">%1$s 引擎已更新：%2$s → %3$s。容器設定已重新整理。</string>
     <string name="html5_switch_hint">使用 HTML5 以獲得更好的效能（測試版）</string>
+    <string name="component_update_title">更新的元件 · 更新</string>
+    <string name="component_update_done">元件已更新。</string>
     <string name="html5_runtime_graphics_alloc_failure">無法為此遊戲在 HTML5 模式下配置圖形資源。請嘗試在容器設定中切換為 Wine。</string>
     <string name="library_runtime_label">執行環境</string>
     <string name="library_runtime_value_webview">WebView</string>

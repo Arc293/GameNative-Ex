@@ -1213,9 +1213,9 @@
     <string name="membership_plans_from">Planuri de la $5/lună</string>
     <string name="membership_plans_from_priced">Planuri de la %1$s/lună</string>
     <plurals name="membership_ai_fixes">
-        <item quantity="one">Răspunsuri, continuări și %1$d remediere personalizată pe lună</item>
-        <item quantity="few">Răspunsuri, continuări și %1$d remedieri personalizate pe lună</item>
-        <item quantity="other">Răspunsuri, continuări și %1$d de remedieri personalizate pe lună</item>
+        <item quantity="one">Răspunsuri, continuări, %1$d remediere personalizată pe lună</item>
+        <item quantity="few">Răspunsuri, continuări, %1$d remedieri personalizate pe lună</item>
+        <item quantity="other">Răspunsuri, continuări, %1$d de remedieri personalizate pe lună</item>
     </plurals>
     <string name="membership_ai_trial_used">Analiza gratuită folosită</string>
     <string name="membership_sheet_title">Abonamentul tău</string>
@@ -1792,7 +1792,6 @@
 	<string name="game_options_help_info">Ajutor &amp; Info</string>
 
 	<!-- System Menu -->
-	<string name="press_b_to_close">Apasă B pentru a închide</string>
 	<string name="menu">Meniu</string>
 
 	<!-- Gamepad Actions -->
@@ -3608,6 +3607,8 @@
     <string name="html5_optin_install_path_unresolvable">Activarea HTML5 nu a putut rezolva calea de instalare.</string>
     <string name="html5_engine_changed">Motorul %1$s actualizat: %2$s → %3$s. Configurația containerului a fost reîmprospătată.</string>
     <string name="html5_switch_hint">Folosește HTML5 pentru performanță mai bună (beta)</string>
+    <string name="component_update_title">Componente mai noi · Actualizează</string>
+    <string name="component_update_done">Componente actualizate.</string>
     <string name="html5_runtime_graphics_alloc_failure">Nu se pot aloca resurse grafice pentru acest titlu în modul HTML5. Încercați să comutați la Wine în setările containerului.</string>
     <string name="library_runtime_label">Runtime</string>
     <string name="library_runtime_value_webview">WebView</string>
