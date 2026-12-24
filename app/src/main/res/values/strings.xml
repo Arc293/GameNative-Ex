@@ -1470,8 +1470,8 @@
     <string name="membership_plans_from">Plans from $5/month</string>
     <string name="membership_plans_from_priced">Plans from %1$s/month</string>
     <plurals name="membership_ai_fixes">
-        <item quantity="one">Answers, replies and %1$d\u00A0custom fix a month</item>
-        <item quantity="other">Answers, replies and %1$d\u00A0custom fixes a month</item>
+        <item quantity="one">Answers, replies, %1$d\u00A0custom fix a month</item>
+        <item quantity="other">Answers, replies, %1$d\u00A0custom fixes a month</item>
     </plurals>
     <string name="membership_ai_trial_used">Free analysis used</string>
     <string name="membership_sheet_title">Your membership</string>
@@ -2171,7 +2171,6 @@
     <string name="game_options_help_info">Help &amp; Info</string>
 
     <!-- System Menu -->
-    <string name="press_b_to_close">Press B to close</string>
     <string name="menu">Menu</string>
 
     <!-- Gamepad Actions -->
@@ -3316,6 +3315,8 @@
          before. %1$s = game name, %2$s = old engine, %3$s = new engine. -->
     <string name="html5_engine_changed">%1$s engine updated: %2$s → %3$s. Container config refreshed.</string>
     <string name="html5_switch_hint">Use HTML5 for better performance (beta)</string>
+    <string name="component_update_title">Newer components · Update</string>
+    <string name="component_update_done">Components updated.</string>
 
     <!-- prophylactic shader-compile failure surface. fired when the WebView reports 3+ GLSL
          uniform/varying overflow errors within 15s of launch (typically heavy WebGL2 titles

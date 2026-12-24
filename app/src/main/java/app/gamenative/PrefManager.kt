@@ -5,6 +5,7 @@ import android.content.pm.ActivityInfo
 import androidx.compose.runtime.mutableStateOf
 import androidx.datastore.core.DataStore
 import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
+import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.byteArrayPreferencesKey
@@ -99,7 +100,7 @@ object PrefManager {
 
     fun clearPreferences() {
         scope.launch {
-            dataStore.edit { it.clear() }
+            editPrefs { it.clear() }
         }
     }
 
@@ -111,7 +112,7 @@ object PrefManager {
      */
     fun clearSteamSessionPreferences() {
         scope.launch {
-            dataStore.edit { pref ->
+            editPrefs { pref ->
                 pref.remove(USER_NAME)
                 pref.remove(ACCESS_TOKEN_ENC)
                 pref.remove(REFRESH_TOKEN_ENC)
@@ -154,13 +155,21 @@ object PrefManager {
     @Suppress("SameParameterValue")
     private fun <T> setPref(key: Preferences.Key<T>, value: T) {
         scope.launch {
-            dataStore.edit { pref -> pref[key] = value }
+            editPrefs { pref -> pref[key] = value }
         }
     }
 
     private fun <T> removePref(key: Preferences.Key<T>) {
         scope.launch {
-            dataStore.edit { pref -> pref.remove(key) }
+            editPrefs { pref -> pref.remove(key) }
+        }
+    }
+
+    private suspend fun editPrefs(transform: suspend (MutablePreferences) -> Unit) {
+        try {
+            dataStore.edit(transform)
+        } catch (e: IOException) {
+            Timber.e(e, "Failed to write preferences")
         }
     }
 
@@ -177,6 +186,21 @@ object PrefManager {
         get() = getPref(COMPONENT_MANIFEST_FETCHED_AT, 0L)
         set(value) {
             setPref(COMPONENT_MANIFEST_FETCHED_AT, value)
+        }
+
+    /* Latest component builds */
+    private val LATEST_COMPONENTS_JSON = stringPreferencesKey("latest_components_json")
+    var latestComponentsJson: String
+        get() = getPref(LATEST_COMPONENTS_JSON, "")
+        set(value) {
+            setPref(LATEST_COMPONENTS_JSON, value)
+        }
+
+    private val LATEST_COMPONENTS_FETCHED_AT = longPreferencesKey("latest_components_fetched_at")
+    var latestComponentsFetchedAt: Long
+        get() = getPref(LATEST_COMPONENTS_FETCHED_AT, 0L)
+        set(value) {
+            setPref(LATEST_COMPONENTS_FETCHED_AT, value)
         }
 
     private val OPTIMIZE_DEVICE_ID = stringPreferencesKey("optimize_device_id")
@@ -1069,7 +1093,7 @@ object PrefManager {
         }
         set(value) {
             scope.launch {
-                dataStore.edit { pref -> pref[CLIENT_ID] = value!! }
+                editPrefs { pref -> pref[CLIENT_ID] = value!! }
             }
         }
 
@@ -1995,7 +2019,7 @@ object PrefManager {
             }
             scope.launch {
                 val serialized = Json.encodeToString(value)
-                dataStore.edit { pref ->
+                editPrefs { pref ->
                     val isLatest = synchronized(favoritePersistenceLock) {
                         version == favoritePersistenceVersion
                     }
@@ -2028,7 +2052,7 @@ object PrefManager {
     fun markSteamEulasAccepted(eulas: List<EulaInfo>) {
         if (eulas.isEmpty()) return
         runBlocking {
-            dataStore.edit { pref ->
+            editPrefs { pref ->
                 val current = try {
                     Json.decodeFromString<Set<String>>(pref[ACCEPTED_STEAM_EULAS] ?: "[]")
                 } catch (e: Exception) {
@@ -2259,7 +2283,7 @@ object PrefManager {
 
     fun setPreferredFamilyLender(appId: Int, lenderSteamId: Long?) {
         scope.launch {
-            dataStore.edit { pref ->
+            editPrefs { pref ->
                 val current = decodePreferredFamilyLenders(pref[PREFERRED_FAMILY_LENDERS_JSON] ?: "{}")
                 val updated = current.toMutableMap()
                 if (lenderSteamId == null || lenderSteamId == 0L) {

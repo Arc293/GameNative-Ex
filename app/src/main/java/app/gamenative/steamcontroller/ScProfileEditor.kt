@@ -112,8 +112,8 @@ data class EditBinding(
 
     fun toActivator(): Activator = when (activator) {
         EditActivator.REGULAR -> Activator.Regular
-        EditActivator.DOUBLE_PRESS -> Activator.DoublePress(if (activatorMs > 0) activatorMs.toLong() else 300)
-        EditActivator.LONG_PRESS -> Activator.LongPress(if (activatorMs > 0) activatorMs.toLong() else 500)
+        EditActivator.DOUBLE_PRESS -> Activator.DoublePress(if (activatorMs > 0) activatorMs.toLong() else 190)
+        EditActivator.LONG_PRESS -> Activator.LongPress(if (activatorMs > 0) activatorMs.toLong() else 450)
         EditActivator.TURBO -> Activator.Turbo(if (activatorMs > 0) activatorMs.toLong() else 80)
         EditActivator.RELEASE -> Activator.OnRelease
     }
@@ -319,6 +319,8 @@ data class EditAnalog(
             is PadMode.DirectionalSwipe -> null
             is PadMode.Joystick -> null
             is PadMode.MouseJoystick -> null
+            is PadMode.AsJoystick -> null
+            is PadMode.ButtonPad -> null
             is PadMode.ScrollWheel -> EditAnalog(AnalogMode.SCROLL_WHEEL, scrollStep = m.step, invertY = m.invertY)
             is PadMode.DPad -> EditAnalog(
                 AnalogMode.DPAD, deadzonePct = (m.deadzone * 100f).roundToInt(),
@@ -470,12 +472,15 @@ data class EditHaptics(
     val enabled: Boolean = true,
     val leftPadEnabled: Boolean = true,
     val rightPadEnabled: Boolean = true,
-    val detentStep: Int = 7600,
+    val detentStep: Int = 3000,
 ) {
     fun toRuntime(base: HapticSettings): HapticSettings =
-        base.copy(enabled = enabled, leftPadEnabled = leftPadEnabled, rightPadEnabled = rightPadEnabled, detentStep = detentStep)
+        base.copy(enabled = enabled, leftPadEnabled = leftPadEnabled, rightPadEnabled = rightPadEnabled,
+            // 7600 was the old saved default (configs store defaults); it and nonsense values take Steam's spacing
+            detentStep = if (detentStep <= 0 || detentStep == LEGACY_DETENT_STEP) base.detentStep else detentStep)
 
     companion object {
+        private const val LEGACY_DETENT_STEP = 7600
         fun from(h: HapticSettings) = EditHaptics(h.enabled, h.leftPadEnabled, h.rightPadEnabled, h.detentStep)
     }
 }

@@ -133,9 +133,9 @@ sealed class Activator {
     /** Press on down, release on up (default). */
     object Regular : Activator()
     /** Pulse only if pressed twice within [windowMs]; a single press does nothing. */
-    data class DoublePress(val windowMs: Long = 300) : Activator()
+    data class DoublePress(val windowMs: Long = 190) : Activator()
     /** Press once held for [holdMs] (stays held until physical release). */
-    data class LongPress(val holdMs: Long = 500) : Activator()
+    data class LongPress(val holdMs: Long = 450) : Activator()
     /** While held, pulse every [intervalMs] (rapid fire). */
     data class Turbo(val intervalMs: Long = 80) : Activator()
     /** Fire (a quick pulse) on the **release** edge — Steam's `release` activator ("do X when you let go"). */
@@ -300,6 +300,16 @@ sealed class PadMode {
         /** CROSS_GATE dead-diagonal band width, normalized 0..1 (Steam `overlap_region`/32768; def 4000 ≈ 0.122). */
         val overlap: Float = 4000f / 32768f,
     ) : PadMode()
+    /**
+     * Button Pad (Steam pad `four_buttons`): four round virtual buttons, Y top, A bottom, X left, B right, each
+     * centred [distance] pad units from the middle with [radius] reach (Steam `button_dist` def 20000, `button_size`
+     * def 18000). Buttons whose circle holds the finger are pressed, so overlaps press two. [requiresClick] (Steam
+     * default on) = only while the pad is clicked, else while touched.
+     */
+    data class ButtonPad(
+        val up: ScOutput, val down: ScOutput, val left: ScOutput, val right: ScOutput,
+        val radius: Int = 18000, val distance: Int = 20000, val requiresClick: Boolean = true,
+    ) : PadMode()
     /** Finger slide → scroll wheel: every [step] pad-units of vertical travel emits one wheel click. */
     data class ScrollWheel(val step: Int = 6000, val invertY: Boolean = false) : PadMode()
     /**
@@ -357,6 +367,19 @@ sealed class PadMode {
      * center, stops on lift. Unlike relative [Mouse] (drag = delta) it keeps moving while the finger is held off-centre.
      */
     data class MouseJoystick(val sensitivity: Float = 20f, val deadzone: Float = 0.10f, val invertY: Boolean = false) : PadMode()
+    /**
+     * As Joystick (Steam pad `mouse_joystick`): mouse-style input sent to a gamepad STICK. Finger speed sets stick
+     * deflection, like a mouse that moves a stick; it drops to zero when the finger stops or lifts. Steam's `gamepad_fps`
+     * template uses this for the camera on games without mouse support. [stick] = Steam `output_joystick` (default
+     * right). [fullSpeed] = finger speed (pad units/s) that reaches full deflection; feel-tuned, not Steam-matched yet.
+     */
+    data class AsJoystick(
+        val stick: Stick = Stick.RIGHT,
+        val sensitivity: Float = 1f,
+        val invertY: Boolean = false,
+        val fullSpeed: Float = 131072f,
+        val jitterFloor: Int = 24,
+    ) : PadMode()
     /**
      * Single-button pad (Steam `single_button`): touching/clicking anywhere on the pad fires [output]. No cursor,
      * no menu — the whole surface is one button. [onClick] = fire on pad CLICK (else on TOUCH).
@@ -444,19 +467,34 @@ enum class GyroActivation { ENABLE, SUPPRESS, TOGGLE }
  *  ACCEL_REF being a raw-speed reference tuned on-device. */
 enum class GyroAccel(val gain: Float) { OFF(0f), LINEAR(1f), RELAXED(0.5f), AGGRESSIVE(2f) }
 
-/**
- * Trackpad/haptic feel parameters — profile-driven so the binding-editor UI can expose full haptics control
- * (docs/STEAM-INPUT-FEATURES.md §8). Defaults are the values tuned-by-feel from the USBPcap capture and
- * confirmed over USB on-phone 2026-06-17.
- */
+/** Trackpad/trigger haptics, profile-driven so the editor can expose them. Defaults = what Steam sends, captured
+ *  from Steam 11347972 via a fake Triton and the real controller: mouse pad tick every 3000 units of travel at
+ *  -9 dB, scroll-wheel pad tick every 20° at -1 dB, pad click pulse on press and release, trigger pulse at 40%
+ *  travel and on release below 25%, no touch tick. */
 data class HapticSettings(
     val enabled: Boolean = true,
     val leftPadEnabled: Boolean = true,
     val rightPadEnabled: Boolean = true,
+    /** Our old press-down click (`82 side 02`). Off: Steam never sends it; its pad click feel is [padClickPulse]. */
+    val synthClick: Boolean = false,
+    /** Steam's pad click feel: `81 <side> 90 01 00 00 01 00` on click press and on release (real controller under
+     *  Steam, 2026-12-21, bench/haptics/raw/padclick_real). Without it the click has no feel over BLE. */
+    val padClickPulse: Boolean = true,
     val clickGain: Int = 0xFE,    // press-down click loudness (int8 dB; less-negative = louder)
-    val tickGain: Int = 0xF7,     // slide detent loudness
-    val detentStep: Int = 7600,   // pad-units of travel between detent ticks
-    val moveNoise: Int = 220,     // per-report delta below this is jitter (ignored)
+    /** Tick on pad touch-down and lift. Off: Steam never sends one for a touch. The `82 <side> 01 00` seen at touch in
+     *  the first desktop capture was the desktop click's Soft_Press haptic, set off by that script's pressure 6000;
+     *  real light touches (~800) get none (2026-12-21 recapture + real controller). */
+    val touchTick: Boolean = false,
+    val touchGain: Int = 0x00,    // touch-down / lift tick
+    val tickGain: Int = 0xF7,     // slide detent loudness (mouse-style pads)
+    val detentStep: Int = 3000,   // pad-units of travel between detent ticks (Steam: 2999-3001 at any speed)
+    val rotaryStepDeg: Float = 20f, // scroll-wheel pads: degrees of rotation per tick
+    val rotaryGain: Int = 0xFF,
+    val rotaryMinRadius: Int = 3000, // ignore rotation this close to the pad centre (angle is noise there)
+    val moveNoise: Int = 40,      // per-report |dx|+|dy| below this is jitter (ignored)
+    val triggerPulse: Boolean = true,
+    val triggerOn: Int = 13100,   // ~40%: Steam fired at 13106 (40.0%), not at 12287 (37.5%)
+    val triggerOff: Int = 8191,   // ~25%: release when below; Steam held at 8191 (25.0%), released at 7372 (22.5%)
 )
 
 /**

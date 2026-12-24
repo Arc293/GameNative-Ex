@@ -223,6 +223,9 @@ import app.gamenative.utils.CustomGameScanner
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
+class SteamAccountIdUnavailableException(appId: Int) :
+    IllegalStateException("No Steam account id to resolve cloud save paths for appId=$appId")
+
 @AndroidEntryPoint
 class SteamService : Service(), IChallengeUrlChanged {
 
@@ -2192,6 +2195,11 @@ class SteamService : Service(), IChallengeUrlChanged {
         suspend fun deleteApp(appId: Int): Boolean = withContext(Dispatchers.IO) {
             // the close-time cloud sync uploads out of this install dir; deleting mid-upload leaves it half sent.
             CloseSyncTracker.awaitIdle(CloseSyncTracker.keyOf(GameSource.STEAM, appId))
+            val service = instance
+            if (service == null) {
+                Timber.w("Steam service is not running, cannot delete app $appId")
+                return@withContext false
+            }
             getAppDownloadInfo(appId)?.let { download ->
                 download.cancel()
                 download.awaitCompletion()
@@ -2199,67 +2207,75 @@ class SteamService : Service(), IChallengeUrlChanged {
             val deletionLease = GameLocks.tryAcquire(appId.toString())
                 ?: return@withContext false
             try {
-            instance?.let { FossilizeManager.dropStagedPool(it.applicationContext, "steam", appId.toString()) }
-            // snapshot path before marker removal (removing the marker changes resolution)
-            val appInfo = getInstalledApp(appId)
-            val result = if (appInfo?.isImported == true) {
-                // For imported game, do cleanup
-                // Remove from manual folders list and invalidate cache
-                val folderPath = appInfo.customInstallPath
-                val manualFolders = PrefManager.customGameManualFolders.toMutableSet()
-                manualFolders.remove(folderPath)
-                PrefManager.customGameManualFolders = manualFolders
-                CustomGameScanner.invalidateCache()
+                FossilizeManager.dropStagedPool(service.applicationContext, "steam", appId.toString())
+                // snapshot path before marker removal (removing the marker changes resolution)
+                val appInfo = getInstalledApp(appId)
+                val result = if (appInfo?.isImported == true) {
+                    // For imported game, do cleanup
+                    // Remove from manual folders list and invalidate cache
+                    val folderPath = appInfo.customInstallPath
+                    val manualFolders = PrefManager.customGameManualFolders.toMutableSet()
+                    manualFolders.remove(folderPath)
+                    PrefManager.customGameManualFolders = manualFolders
+                    CustomGameScanner.invalidateCache()
 
-                MarkerUtils.removeMarker(folderPath, Marker.DOWNLOAD_COMPLETE_MARKER)
+                    MarkerUtils.removeMarker(folderPath, Marker.DOWNLOAD_COMPLETE_MARKER)
 
-                true
-            } else {
-                // Remove download from GameDownloadService
-                GameDownloadService.removeDownload(instance?.applicationContext!!, GameSource.STEAM, appId.toString())
-
-                val appDirPath = getAppDirPath(appId)
-                val appDir = File(appDirPath)
-
-                if (isInstallRootOrAbove(appDir)) {
-                    // no app info, or a folder name that points at the root: other games live here
-                    Timber.e("Refusing to delete $appDirPath for app $appId: it is an install root")
-                    false
+                    true
                 } else {
-                    if (appDir.exists()) {
-                        MarkerUtils.removeMarker(appDirPath, Marker.DOWNLOAD_COMPLETE_MARKER)
-                    }
+                    // Remove download from GameDownloadService
+                    GameDownloadService.removeDownload(service.applicationContext, GameSource.STEAM, appId.toString())
 
-                    NativeTreeDelete.deleteTreeFast(appDir)
-                }
-            }
+                    val appDirPath = getAppDirPath(appId)
+                    val appDir = File(appDirPath)
 
-            // Remove from DB
-            workshopPausedApps.remove(appId)
-            with(instance!!) {
-                db.withTransaction {
-                    appInfoDao.deleteApp(appId)
-                    PrefManager.clearSteamDownloadMode(appId)
-                    changeNumbersDao.deleteByAppId(appId)
-                    fileChangeListsDao.deleteByAppId(appId)
-                    steamFileHashCacheDao.deleteByAppId(appId)
-                    downloadingAppInfoDao.deleteApp(appId)
-                    appDao.clearWorkshopState(appId)
+                    if (isInstallRootOrAbove(appDir)) {
+                        // no app info, or a folder name that points at the root: other games live here
+                        Timber.e("Refusing to delete $appDirPath for app $appId: it is an install root")
+                        false
+                    } else {
+                        if (appDir.exists()) {
+                            MarkerUtils.removeMarker(appDirPath, Marker.DOWNLOAD_COMPLETE_MARKER)
+                        }
 
-                    val indirectDlcAppIds = getDownloadableDlcAppsOf(appId).orEmpty().map { it.id }
-                    indirectDlcAppIds.forEach { dlcAppId ->
-                        appInfoDao.deleteApp(dlcAppId)
-                        changeNumbersDao.deleteByAppId(dlcAppId)
-                        fileChangeListsDao.deleteByAppId(dlcAppId)
-                        steamFileHashCacheDao.deleteByAppId(dlcAppId)
+                        NativeTreeDelete.deleteTreeFast(appDir)
                     }
                 }
-            }
 
-            if (result) ExIntegration.forgetInstallation(appId)
-            return@withContext result
+                // Remove from DB
+                workshopPausedApps.remove(appId)
+                with(service) {
+                    db.withTransaction {
+                        appInfoDao.deleteApp(appId)
+                        clearSteamDownloadModeOrLog(appId)
+                        changeNumbersDao.deleteByAppId(appId)
+                        fileChangeListsDao.deleteByAppId(appId)
+                        steamFileHashCacheDao.deleteByAppId(appId)
+                        downloadingAppInfoDao.deleteApp(appId)
+                        appDao.clearWorkshopState(appId)
+
+                        val indirectDlcAppIds = getDownloadableDlcAppsOf(appId).orEmpty().map { it.id }
+                        indirectDlcAppIds.forEach { dlcAppId ->
+                            appInfoDao.deleteApp(dlcAppId)
+                            changeNumbersDao.deleteByAppId(dlcAppId)
+                            fileChangeListsDao.deleteByAppId(dlcAppId)
+                            steamFileHashCacheDao.deleteByAppId(dlcAppId)
+                        }
+                    }
+                }
+
+                if (result) ExIntegration.forgetInstallation(appId)
+                return@withContext result
             } finally {
                 deletionLease.close()
+            }
+        }
+
+        private suspend fun clearSteamDownloadModeOrLog(appId: Int) {
+            try {
+                PrefManager.clearSteamDownloadMode(appId)
+            } catch (e: IOException) {
+                Timber.e(e, "Could not clear the download mode for app $appId")
             }
         }
 
@@ -2278,7 +2294,7 @@ class SteamService : Service(), IChallengeUrlChanged {
                 GameDownloadService.removeDownload(context, GameSource.STEAM, appId.toString())
             }
             instance?.downloadingAppInfoDao?.deleteApp(appId)
-            PrefManager.clearSteamDownloadMode(appId)
+            clearSteamDownloadModeOrLog(appId)
             // The interrupted run may have put original Steam DLLs back, so the next launch
             // must patch again, as it does after a finished run.
             val appDirPath = getAppDirPath(appId)
@@ -2846,7 +2862,16 @@ class SteamService : Service(), IChallengeUrlChanged {
             // Save downloading app info, plus the mode this run was started with (DataStore — see
             // `resumeModeFor`: a resume must keep its intent, and a database column would force a
             // schema version bump that traps any build on an older version).
-            runBlocking {
+            val modeSaved = runBlocking {
+                // Awaited in the same blocking scope as the record itself: the mode must be durable
+                // before the run can be interrupted, or the resume reads nothing and falls back to
+                // UPDATE — silently upgrading an interrupted VERIFY.
+                try {
+                    PrefManager.setSteamDownloadMode(appId, mode.name)
+                } catch (e: IOException) {
+                    Timber.e(e, "Could not save the download mode for app $appId, not starting the download")
+                    return@runBlocking false
+                }
                 instance?.downloadingAppInfoDao?.insert(
                     DownloadingAppInfo(
                         appId,
@@ -2854,11 +2879,9 @@ class SteamService : Service(), IChallengeUrlChanged {
                         branch = branch,
                     ),
                 )
-                // Awaited in the same blocking scope as the record itself: the mode must be durable
-                // before the run can be interrupted, or the resume reads nothing and falls back to
-                // UPDATE — silently upgrading an interrupted VERIFY.
-                PrefManager.setSteamDownloadMode(appId, mode.name)
+                true
             }
+            if (!modeSaved) return null
 
             val info = DownloadInfo(selectedDepots.size, appId, downloadingAppIds).also { di ->
                 di.setPersistencePath(appDirPath)
@@ -3148,7 +3171,7 @@ class SteamService : Service(), IChallengeUrlChanged {
 
                         // Remove the downloading app info (and the recorded mode with it)
                         instance?.downloadingAppInfoDao?.deleteApp(appId)
-                        PrefManager.clearSteamDownloadMode(appId)
+                        clearSteamDownloadModeOrLog(appId)
                     } catch (e: CancellationException) {
                         Timber.d(e, "Download canceled for app $appId")
                         throw e
@@ -3242,7 +3265,7 @@ class SteamService : Service(), IChallengeUrlChanged {
 
                 // clean up DB record BEFORE notifying UI to avoid stale "Resume" button
                 instance?.downloadingAppInfoDao?.deleteApp(downloadInfo.gameId)
-                PrefManager.clearSteamDownloadMode(downloadInfo.gameId)
+                clearSteamDownloadModeOrLog(downloadInfo.gameId)
 
                 // Clear persisted bytes now — depot install is committed. Post-install sync is
                 // best-effort and may be cancelled, so this must not be deferred past the sync block.
@@ -3516,6 +3539,10 @@ class SteamService : Service(), IChallengeUrlChanged {
                                 }
                             }
                         }
+                        break
+                    } catch (e: SteamAccountIdUnavailableException) {
+                        Timber.e(e, "Cloud sync failed for appId=$appId")
+                        syncResult = PostSyncInfo(SyncResult.UnknownFail)
                         break
                     } catch (e: AsyncJobFailedException) {
                         if (attempt == maxAttempts) {
@@ -4002,7 +4029,7 @@ class SteamService : Service(), IChallengeUrlChanged {
         }
 
         suspend fun getOwnedGames(friendID: Long): List<OwnedGames> = withContext(Dispatchers.IO) {
-            instance?._unifiedFriends!!.getOwnedGames(friendID)
+            instance?._unifiedFriends?.getOwnedGames(friendID) ?: emptyList()
         }
 
         suspend fun getOwnedGamesOrNull(friendID: Long): List<OwnedGames>? = withContext(Dispatchers.IO) {

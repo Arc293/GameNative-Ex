@@ -11,6 +11,7 @@ import `in`.dragonbra.javasteam.rpc.service.PublishedFile
 import `in`.dragonbra.javasteam.steam.handlers.steamapps.License
 import `in`.dragonbra.javasteam.steam.handlers.steamunifiedmessages.SteamUnifiedMessages
 import `in`.dragonbra.javasteam.steam.steamclient.SteamClient
+import `in`.dragonbra.javasteam.types.KeyValue
 import `in`.dragonbra.javasteam.types.SteamID
 import android.content.Context
 import app.gamenative.PrefManager
@@ -280,6 +281,7 @@ object WorkshopManager {
                     removedCount++
                     Timber.tag(TAG).d("Removed unsubscribed workshop item: ${dir.name}")
                 }
+                deleteItemState(dir)
                 // Also clean up any .partial directory
                 val partialDir = File(workshopContentDir, "${dir.name}.partial")
                 partialDir.deleteRecursively()
@@ -290,13 +292,72 @@ object WorkshopManager {
         }
     }
 
-    private const val COMPLETE_MARKER = ".workshop_complete"
+    private const val COMPLETE_MARKER = "workshop_complete"
+    private const val ZIP_EXTRACTED_MARKER = "zip_extracted"
+    private const val LEGACY_COMPLETE_MARKER = ".workshop_complete"
+    private const val LEGACY_ZIP_EXTRACTED_MARKER = ".zip_extracted"
+    private const val DEPOT_DOWNLOADER_DIR = ".DepotDownloader"
+    private const val ITEM_STATE_DIR = "gamenative"
     private const val MIN_SIZE_VALIDATION_BYTES = 8L * 1024L * 1024L
     private const val SUSPICIOUS_SIZE_RATIO_DIVISOR = 20L
 
+    /**
+     * App bookkeeping for a Workshop item (markers, preview image), kept in
+     * workshop/gamenative/<appId>/<itemId>/ so that workshop/content/<appId>/<itemId>/
+     * holds only the payload. Games such as Vampire Survivors reject item
+     * folders that contain any file they don't expect.
+     */
+    internal fun itemStateDir(itemDir: File): File {
+        val appDir = itemDir.absoluteFile.parentFile ?: return File(itemDir, ITEM_STATE_DIR)
+        val workshopDir = appDir.parentFile?.parentFile ?: appDir
+        return File(workshopDir, "$ITEM_STATE_DIR/${appDir.name}/${itemDir.name}")
+    }
+
+    private fun completeMarkerOf(itemDir: File): File = File(itemStateDir(itemDir), COMPLETE_MARKER)
+
+    private fun zipExtractedMarkerOf(itemDir: File): File = File(itemStateDir(itemDir), ZIP_EXTRACTED_MARKER)
+
+    private fun deleteItemState(itemDir: File) {
+        itemStateDir(itemDir).deleteRecursively()
+    }
+
+    /**
+     * Moves markers and the downloaded preview image that older builds kept
+     * inside each item folder to [itemStateDir], and drops the downloader's
+     * metadata folder from completed items. No item is re-downloaded.
+     */
+    internal fun migrateLegacyItemState(workshopContentDir: File) {
+        workshopContentDir.listFiles()?.forEach { itemDir ->
+            if (!itemDir.isDirectory || itemDir.name.toLongOrNull() == null) return@forEach
+            val stateDir = itemStateDir(itemDir)
+            val legacyComplete = File(itemDir, LEGACY_COMPLETE_MARKER)
+            val wasManaged = legacyComplete.isFile
+            val legacyFiles = listOfNotNull(
+                legacyComplete to COMPLETE_MARKER,
+                File(itemDir, LEGACY_ZIP_EXTRACTED_MARKER) to ZIP_EXTRACTED_MARKER,
+                if (wasManaged) findPreviewImageIn(itemDir)?.let { it to it.name } else null,
+            )
+            legacyFiles.forEach { (legacy, name) ->
+                if (!legacy.isFile) return@forEach
+                val target = File(stateDir, name)
+                stateDir.mkdirs()
+                if (!target.exists()) legacy.copyTo(target)
+                legacy.delete()
+            }
+            removeDepotDownloaderDir(itemDir)
+        }
+    }
+
+    private fun removeDepotDownloaderDir(itemDir: File) {
+        val partialDir = File(itemDir.parentFile, "${itemDir.name}.partial")
+        if (completeMarkerOf(itemDir).isFile && !partialDir.exists()) {
+            File(itemDir, DEPOT_DOWNLOADER_DIR).deleteRecursively()
+        }
+    }
+
     private fun needsYomiWorkshopZipRestore(item: WorkshopItem, itemDir: File): Boolean {
         return item.appId == YOMI_HUSTLE_APP_ID &&
-            File(itemDir, ".zip_extracted").isFile &&
+            zipExtractedMarkerOf(itemDir).isFile &&
             itemDir.listFiles()?.none {
                 it.isFile && it.extension.equals("zip", ignoreCase = true)
             } != false
@@ -307,7 +368,7 @@ object WorkshopManager {
      * - It has downloadable content (fileUrl or manifestId)
      * - Its directory doesn't exist or is empty
      * - It has a leftover .partial directory
-     * - It's missing the `.workshop_complete` marker (crash recovery)
+     * - It's missing its complete marker (crash recovery)
      * - The mod has been updated on Steam since we last downloaded it
      */
     fun getItemsNeedingSync(
@@ -315,6 +376,7 @@ object WorkshopManager {
         workshopContentDir: File,
     ): List<WorkshopItem> {
         cleanupGeneratedSteamSettingsInWorkshopContent(workshopContentDir)
+        migrateLegacyItemState(workshopContentDir)
         Timber.tag(TAG).d(
             "getItemsNeedingSync: checking ${items.size} items in $workshopContentDir " +
                 "(exists=${workshopContentDir.exists()})"
@@ -330,7 +392,7 @@ object WorkshopManager {
             }
             val itemDir = File(workshopContentDir, item.publishedFileId.toString())
             val partialDir = File(workshopContentDir, "${item.publishedFileId}.partial")
-            val completeMarker = File(itemDir, COMPLETE_MARKER)
+            val completeMarker = completeMarkerOf(itemDir)
 
             // Older builds extracted YOMI's Workshop ZIPs and deleted the archives.
             // Re-download those items once so the original archive (and therefore
@@ -391,7 +453,7 @@ object WorkshopManager {
     }
 
     /**
-     * Ensures `.workshop_complete` markers are stamped with the current
+     * Ensures complete markers are stamped with the current
      * `timeUpdated` so that future update detection does not trigger a
      * wasteful re-download or re-prompt for already-current content.
      */
@@ -402,7 +464,7 @@ object WorkshopManager {
         var updatedCount = 0
         for (item in items) {
             val itemDir = File(workshopContentDir, item.publishedFileId.toString())
-            val completeMarker = File(itemDir, COMPLETE_MARKER)
+            val completeMarker = completeMarkerOf(itemDir)
             if (!completeMarker.exists()) continue
             if (item.timeUpdated <= 0) continue
             val existing = runCatching { completeMarker.readText().trim().toLongOrNull() }.getOrNull()
@@ -440,7 +502,7 @@ object WorkshopManager {
             val goodFile = File(itemDir, baseName)
             if (goodFile.exists()) continue
 
-            // Find a single misnamed content file (not dotfiles like .workshop_complete)
+            // Find a single misnamed content file (not dotfiles)
             val contentFiles = itemDir.listFiles()
                 ?.filter { it.isFile && !it.name.startsWith(".") }
                 ?: continue
@@ -588,7 +650,7 @@ object WorkshopManager {
      * item directories whose only substantive file is a `.zip`, extracts it
      * in-place, and deletes the archive.
      *
-     * A `.zip_extracted` marker file prevents re-extraction on subsequent runs.
+     * A zip-extracted marker in [itemStateDir] prevents re-extraction on subsequent runs.
      * Preview images (`preview.jpg`/`preview.png`) are preserved.
      *
      * Games in [SKIP_ZIP_EXTRACTION_APP_IDS] are skipped — they read .zip
@@ -608,7 +670,7 @@ object WorkshopManager {
             if (!itemDir.isDirectory) return@forEach
 
             // Skip if already extracted
-            if (File(itemDir, ".zip_extracted").exists()) return@forEach
+            if (zipExtractedMarkerOf(itemDir).exists()) return@forEach
 
             // Find content files (skip hidden files and preview images)
             val contentFiles = itemDir.listFiles()?.filter { f ->
@@ -656,7 +718,7 @@ object WorkshopManager {
                 }
                 // Successfully extracted — remove the zip and leave a marker
                 zipFile.delete()
-                File(itemDir, ".zip_extracted").createNewFile()
+                zipExtractedMarkerOf(itemDir).apply { parentFile?.mkdirs() }.createNewFile()
                 extractedCount++
                 Timber.tag(TAG).d("Extracted ZIP mod: ${zipFile.name} in ${itemDir.name}")
             } catch (e: Exception) {
@@ -878,7 +940,7 @@ object WorkshopManager {
      *
      * Items are downloaded concurrently (limited by a semaphore based on the user's
      * speed setting) for significantly better throughput. Each item writes a
-     * `.workshop_complete` marker on success for crash recovery.
+     * complete marker on success for crash recovery.
      *
      * @param items Workshop items to download
      * @param steamClient Active SteamClient instance
@@ -940,7 +1002,7 @@ object WorkshopManager {
             httpItems.mapTo(allJobs) { item ->
                 async {
                     val itemDir = File(workshopContentDir, item.publishedFileId.toString())
-                    val completeMarker = File(itemDir, COMPLETE_MARKER)
+                    val completeMarker = completeMarkerOf(itemDir)
                     try {
                         // Only the actual download needs the semaphore permit.
                         // Preview images are cosmetic and must not block other
@@ -961,6 +1023,7 @@ object WorkshopManager {
 
                             itemDir.mkdirs()
                             // Write marker immediately — mod content is on disk.
+                            completeMarker.parentFile?.mkdirs()
                             completeMarker.writeText(item.timeUpdated.toString())
                         }
                         // Semaphore released — progress update + preview don't
@@ -1013,7 +1076,7 @@ object WorkshopManager {
                     wsItem: WorkshopItem,
                 ): Triple<DepotDownloader, File, File> {
                     val dir = File(workshopContentDir, wsItem.publishedFileId.toString())
-                    val marker = File(dir, COMPLETE_MARKER)
+                    val marker = completeMarkerOf(dir)
                     // Don't delete the marker here — this may be a
                     // pipelined pre-start for the NEXT item. Deleting
                     // the marker now would lose "already complete" state
@@ -1130,9 +1193,11 @@ object WorkshopManager {
                         val hasContent = itemDir.exists() &&
                             (itemDir.listFiles()?.any { !it.name.startsWith(".") } == true)
                         if (hasContent) {
+                            completeMarker.parentFile?.mkdirs()
                             completeMarker.writeText(item.timeUpdated.toString())
                             File(workshopContentDir, "${item.publishedFileId}.partial")
                                 .deleteRecursively()
+                            removeDepotDownloaderDir(itemDir)
                             val done = completedCount.incrementAndGet()
                             Timber.tag(TAG).i(
                                 "Workshop item $done/$totalItems completed: '${item.title}'"
@@ -1205,8 +1270,8 @@ object WorkshopManager {
 
     /**
      * Downloads the preview image for a workshop item if available.
-     * Saved as preview.jpg (or matching extension) in the item directory
-     * so that in-game mod managers can display it.
+     * Saved as preview.jpg (or matching extension) in [itemStateDir]; it is
+     * served to games through steam_settings/mod_images.
      */
     private suspend fun downloadPreviewImage(item: WorkshopItem, itemDir: File) {
         if (item.previewUrl.isEmpty()) return
@@ -1214,8 +1279,9 @@ object WorkshopManager {
             try {
                 val ext = item.previewUrl.substringAfterLast('.').substringBefore('?')
                     .lowercase().let { if (it in listOf("jpg", "jpeg", "png", "gif")) it else "jpg" }
-                val previewFile = File(itemDir, "preview.$ext")
+                val previewFile = File(itemStateDir(itemDir), "preview.$ext")
                 if (previewFile.exists()) return@withContext
+                previewFile.parentFile?.mkdirs()
 
                 val request = Request.Builder().url(item.previewUrl).build()
                 Net.http.newCall(request).execute().use { response ->
@@ -1408,6 +1474,7 @@ object WorkshopManager {
         if (workshopDir.exists()) {
             workshopDir.deleteRecursively()
         }
+        File(workshopDir.parentFile?.parentFile, "$ITEM_STATE_DIR/${workshopDir.name}").deleteRecursively()
     }
 
     fun cleanupDisabledWorkshopArtifactsForApp(context: Context, appId: Int) {
@@ -1816,11 +1883,15 @@ object WorkshopManager {
     }
 
     /**
-     * Finds a preview image file in a workshop item directory.
-     * Returns the first file matching `preview.{jpg,jpeg,png,gif}`, or null.
+     * Finds the preview image for a workshop item: the downloaded one in
+     * [itemStateDir], else one shipped in the item directory.
      */
     private fun findPreviewImage(itemDir: File): File? =
-        itemDir.listFiles()?.firstOrNull {
+        findPreviewImageIn(itemStateDir(itemDir)) ?: findPreviewImageIn(itemDir)
+
+    /** Returns the first file in [dir] matching `preview.{jpg,jpeg,png,gif}`, or null. */
+    private fun findPreviewImageIn(dir: File): File? =
+        dir.listFiles()?.firstOrNull {
             it.isFile && it.name.startsWith("preview.", ignoreCase = true) &&
                 it.extension.lowercase() in listOf("jpg", "jpeg", "png", "gif")
         }
@@ -1883,6 +1954,7 @@ object WorkshopManager {
         Timber.tag(TAG).w("Invalidating workshop item ${itemDir.name}: $reason")
         deleteDirectoryTreeNoFollow(itemDir)
         deleteDirectoryTreeNoFollow(partialDir)
+        deleteItemState(itemDir)
     }
 
     private fun deleteDirectoryTreeNoFollow(dir: File): Boolean {
@@ -2599,7 +2671,7 @@ object WorkshopManager {
         }
         cleanupGeneratedSteamSettingsInWorkshopContent(workshopContentDir)
         // Only include mod directories that have actual content
-        // (not just .workshop_complete marker or .DepotDownloader metadata)
+        // (not just downloader metadata)
         // and that are still in the enabled items list (if provided).
         val enabledIdSet = if (items.isNotEmpty()) {
             items.map { it.publishedFileId.toString() }.toSet()
@@ -2625,6 +2697,7 @@ object WorkshopManager {
                 ) {
                     Timber.tag(TAG).i("Removing deselected mod content: ${dir.name}")
                     dir.deleteRecursively()
+                    deleteItemState(dir)
                     // Also remove .partial sibling if present
                     File(workshopContentDir, "${dir.name}.partial").deleteRecursively()
                 }
@@ -3993,7 +4066,7 @@ object WorkshopManager {
                 if (payloads.isEmpty()) return@mapNotNull null
 
                 val markerTimestamp = runCatching {
-                    File(itemDir, COMPLETE_MARKER).readText().trim().toLongOrNull()
+                    completeMarkerOf(itemDir).readText().trim().toLongOrNull()
                 }.getOrNull()
 
                 WorkshopItem(
@@ -4062,6 +4135,7 @@ object WorkshopManager {
             onStatus?.invoke("Fixing file names…")
             fixItemFileNames(downloadedItems, workshopContentDir)
         }
+        migrateLegacyItemState(workshopContentDir)
         onStatus?.invoke("Extracting archives…")
         extractCkmFiles(workshopContentDir)
         restoreZipPayloadNames(workshopContentDir)
@@ -4095,12 +4169,19 @@ object WorkshopManager {
         val containerId = "STEAM_$appId"
         var modPathOverride = ""
         var bionicSteam = PrefManager.launchBionicSteam
+        var realSteam = false
         try {
             val container = ContainerUtils.getContainer(context, containerId)
             modPathOverride = container.getExtra("workshopModPath", "")
             bionicSteam = container.isLaunchBionicSteam
+            realSteam = container.isLaunchRealSteam
         } catch (e: Exception) {
             Timber.tag(TAG).w(e, "Failed to read container settings for appId $appId")
+        }
+
+        if (realSteam) {
+            runCatching { writeAppWorkshopManifest(appId, items, workshopContentDir) }
+                .onFailure { Timber.tag(TAG).w(it, "Failed to write appworkshop_$appId.acf") }
         }
 
         configureModSymlinks(
@@ -4113,6 +4194,69 @@ object WorkshopManager {
             compatibilityOverride = compatibilityOverride,
             bionicSteam = bionicSteam,
         )
+    }
+
+    /**
+     * Records completed items in steamapps/workshop/appworkshop_<appId>.acf, which the Steam
+     * client reads to decide what is installed. Without it the client sees no items and tries
+     * to download them itself. Keys the client wrote stay; installed entries for removed folders go.
+     */
+    internal fun writeAppWorkshopManifest(
+        appId: Int,
+        items: List<WorkshopItem>,
+        workshopContentDir: File,
+        now: Long = System.currentTimeMillis() / 1000,
+    ) {
+        val workshopDir = workshopContentDir.absoluteFile.parentFile?.parentFile ?: return
+        val acfFile = File(workshopDir, "appworkshop_$appId.acf")
+        val root = runCatching { KeyValue.loadFromString(acfFile.readText()) }.getOrNull()
+            ?.takeIf { it.name == "AppWorkshop" }
+            ?: KeyValue("AppWorkshop")
+
+        fun KeyValue.child(name: String): KeyValue =
+            children.firstOrNull { it.name == name } ?: KeyValue(name).also { children.add(it) }
+        fun KeyValue.put(name: String, value: Any) {
+            child(name).value = value.toString()
+        }
+        fun KeyValue.long(name: String): Long? =
+            children.firstOrNull { it.name == name }?.value?.toLongOrNull()
+
+        val installed = root.child("WorkshopItemsInstalled")
+        val details = root.child("WorkshopItemDetails")
+        installed.children.removeAll { !File(workshopContentDir, it.name.orEmpty()).isDirectory }
+
+        for (item in items) {
+            val itemDir = File(workshopContentDir, item.publishedFileId.toString())
+            val timeUpdated = runCatching { completeMarkerOf(itemDir).readText().trim().toLong() }.getOrNull()
+                ?: continue
+            val size = workshopPayloadSize(itemDir)
+            if (size <= 0L) continue
+            val manifest = if (item.manifestId != 0L) item.manifestId else -1L
+            installed.child(item.publishedFileId.toString()).apply {
+                put("size", size)
+                put("timeupdated", timeUpdated)
+                put("manifest", manifest)
+            }
+            details.child(item.publishedFileId.toString()).apply {
+                put("manifest", manifest)
+                put("timeupdated", timeUpdated)
+                put("timetouched", now)
+                put("latest_timeupdated", timeUpdated)
+                put("latest_manifest", manifest)
+            }
+        }
+
+        root.put("appid", appId)
+        root.put("SizeOnDisk", installed.children.sumOf { it.long("size") ?: 0L })
+        root.put("NeedsUpdate", 0)
+        root.put("NeedsDownload", 0)
+        if (root.long("TimeLastUpdated") == null) {
+            root.put("TimeLastUpdated", installed.children.mapNotNull { it.long("timeupdated") }.maxOrNull() ?: now)
+        }
+        root.children.sortBy { if (it.name == "WorkshopItemsInstalled" || it.name == "WorkshopItemDetails") 1 else 0 }
+        workshopDir.mkdirs()
+        root.saveToFile(acfFile, false)
+        Timber.tag(TAG).i("Wrote appworkshop_$appId.acf: ${installed.children.size} installed")
     }
 
     private fun rainWorldModId(itemDir: File): String? =
@@ -4445,7 +4589,7 @@ object WorkshopManager {
         // that each item truly lacks content before prompting for re-download.
         val trulyMissing = itemsToSync.filter { item ->
             val itemDir = File(workshopContentDir, item.publishedFileId.toString())
-            val marker = File(itemDir, COMPLETE_MARKER)
+            val marker = completeMarkerOf(itemDir)
             val markerExists = marker.exists()
             val hasContent = itemDir.listFiles()?.any { !it.name.startsWith(".") } == true
             val needsYomiZipRestore = needsYomiWorkshopZipRestore(item, itemDir)

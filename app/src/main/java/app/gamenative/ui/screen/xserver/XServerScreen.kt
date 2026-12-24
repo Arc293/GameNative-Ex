@@ -205,6 +205,7 @@ import app.gamenative.utils.OptimizeState
 import app.gamenative.utils.PhysXLayout
 import app.gamenative.utils.SteamUtils
 import app.gamenative.utils.VcSideBySide
+import app.gamenative.utils.WineComputerName
 import app.gamenative.utils.WineMono
 import app.gamenative.utils.WineMsiCache
 import app.gamenative.utils.downloader.WinComponentDownloader
@@ -742,13 +743,6 @@ fun XServerScreen(
     var showPlayingBlockedDialog by rememberSaveable { mutableStateOf(false) }
     var playingBlockedRemoteName by rememberSaveable { mutableStateOf<String?>(null) }
     var steamHostFailure by remember { mutableStateOf<String?>(null) }
-    fun shouldShowMouseCursor(): Boolean {
-        return !container.isDisableMouseInput &&
-            (!container.isTouchscreenMode || ui.currentGestureConfig.showCursorInTouchscreenMode)
-    }
-    fun applyMouseCursorVisibility() {
-        ui.xServerView?.renderer?.setCursorVisible(shouldShowMouseCursor())
-    }
     val clickHighlightPoints = remember { mutableStateListOf<app.gamenative.ui.component.HighlightPoint>() }
     val shouldTrackDisplayedFrames = remember { AtomicBoolean(false) }
     var fpsLimiterEnabled by rememberSaveable(container.id) { mutableStateOf(initialFpsLimiterEnabled(container)) }
@@ -781,7 +775,7 @@ fun XServerScreen(
     val performanceHudTouchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
     // Pre-install steps and opening the container run on X11; a game follows the container's choice.
     val sessionDisplay = rememberSaveable(container.id, bootToContainer) {
-        if (bootToContainer || resolveDisplayX11(container) ||
+        if (bootToContainer || resolveDisplayX11(container) || !GameNativeDrm.isLoaded ||
             PreInstallSteps.hasPendingSteps(
                 container,
                 appId,
@@ -795,6 +789,18 @@ fun XServerScreen(
     }
     val isX11Display = sessionDisplay == SessionDisplay.X11
     val isGamescopeSession = sessionDisplay == SessionDisplay.GAMESCOPE
+    fun shouldShowMouseCursor(): Boolean {
+        return !container.isDisableMouseInput &&
+            (!container.isTouchscreenMode || ui.currentGestureConfig.showCursorInTouchscreenMode)
+    }
+    fun setMouseCursorVisible(visible: Boolean) {
+        ui.xServerView?.renderer?.setCursorVisible(visible)
+        // Gamescope draws the cursor into its own frame, so it has to be told too.
+        if (isGamescopeSession) GamescopeCommandQueue.setCursorVisible(visible)
+    }
+    fun applyMouseCursorVisibility() {
+        setMouseCursorVisible(shouldShowMouseCursor())
+    }
 
     // Use a central fpsProvider for 2 call sites
     val fpsProvider: () -> Float = {
@@ -1452,7 +1458,7 @@ fun XServerScreen(
                 container.saveData()
                 PluviaApp.touchpadView?.setTouchscreenMouseDisabled(newValue)
                 if (newValue) {
-                    ui.xServerView?.renderer?.setCursorVisible(false)
+                    setMouseCursorVisible(false)
                 } else {
                     applyMouseCursorVisibility()
                 }
@@ -2427,7 +2433,7 @@ fun XServerScreen(
 
                         override fun onUpdateWindowContent(window: Window) {
                             if (!xServerState.value.winStarted && window.isApplicationWindow()) {
-                                if (shouldShowMouseCursor()) renderer?.setCursorVisible(true)
+                                if (shouldShowMouseCursor()) setMouseCursorVisible(true)
                                 xServerState.value.winStarted = true
                             }
                             if (!getxServer().isFlatPresentationEnabled) return
@@ -2590,18 +2596,31 @@ fun XServerScreen(
                             RedistComponents.applyForLaunch(container, appId)
 
                             BootProgress.phase(BootProgress.Phase.WINE_FILES)
-                            runBlocking {
-                                setupWineSystemFiles(
-                                    context,
-                                    firstTimeBoot,
-                                    ui.xServerView!!.getxServer().screenInfo,
-                                    xServerState,
-                                    container,
-                                    containerManager,
-                                    envVars,
-                                    contentsManager,
-                                    onExtractFileListener,
-                                    gameSession = !bootToContainer,
+                            // Read before the prefix's registry files can be replaced from a template.
+                            val systemRegFile = File(container.rootDir, ".wine/system.reg")
+                            val computerName = WineComputerName.storedName(systemRegFile)
+                            try {
+                                runBlocking {
+                                    setupWineSystemFiles(
+                                        context,
+                                        firstTimeBoot,
+                                        ui.xServerView!!.getxServer().screenInfo,
+                                        xServerState,
+                                        container,
+                                        containerManager,
+                                        envVars,
+                                        contentsManager,
+                                        onExtractFileListener,
+                                        gameSession = !bootToContainer,
+                                    )
+                                }
+                            } finally {
+                                // After the registry files are in place, and before anything boots Wine. Also when
+                                // setup fails, so the next launch does not read the template's name as the stored one.
+                                WineComputerName.keepStoredName(
+                                    File(container.rootDir, ".wine/user.reg"),
+                                    systemRegFile,
+                                    computerName,
                                 )
                             }
                             if (isGamescopeSession) {
@@ -5875,7 +5894,7 @@ private fun exit(
     // The panel listener is session-wide, so both display types drop it here.
     releasePanelRefreshListener()
 
-    GameNativeDrm.nativeStop()
+    if (GameNativeDrm.isLoaded) GameNativeDrm.nativeStop()
     PluviaApp.shutdownEnvironment()
     EaLaunchSupport.stop()
 
