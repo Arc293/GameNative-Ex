@@ -9,7 +9,6 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.Settings
-import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -970,7 +969,7 @@ class SteamAppScreen : BaseAppScreen() {
                     } finally {
                         finishExport()
                     }
-                    Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+                    SnackbarManager.show(message)
                 }
             }
         }
@@ -991,16 +990,16 @@ class SteamAppScreen : BaseAppScreen() {
                 AppOptionMenuType.ForceDownloadRemote,
                 onClick = {
                     when {
-                        !SteamService.isLoggedIn -> Toast.makeText(context, R.string.steam_cloud_login, Toast.LENGTH_LONG).show()
+                        !SteamService.isLoggedIn -> SnackbarManager.show(context.getString(R.string.steam_cloud_login))
                         !SteamService.tryAcquireSync(gameId) ->
-                            Toast.makeText(context, R.string.steam_cloud_busy, Toast.LENGTH_SHORT).show()
+                            SnackbarManager.show(context.getString(R.string.steam_cloud_busy))
                         else -> {
                             exporting = true
                             try {
                                 saveCloud.launch("SteamCloud-$gameId-${PrefManager.steamUserAccountId}.zip")
                             } catch (failure: android.content.ActivityNotFoundException) {
                                 finishExport()
-                                Toast.makeText(context, R.string.steam_cloud_error, Toast.LENGTH_LONG).show()
+                                SnackbarManager.show(context.getString(R.string.steam_cloud_error))
                             }
                         }
                     }

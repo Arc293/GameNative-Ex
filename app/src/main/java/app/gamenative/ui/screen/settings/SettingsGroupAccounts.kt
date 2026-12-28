@@ -1,6 +1,5 @@
 package app.gamenative.ui.screen.settings
 
-import android.widget.Toast
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.LaunchedEffect
@@ -30,6 +29,7 @@ import app.gamenative.PrefManager
 import app.gamenative.R
 import app.gamenative.service.rockstar.RockstarAuthManager
 import app.gamenative.ui.theme.settingsTileColors
+import app.gamenative.ui.util.SnackbarManager
 import com.alorma.compose.settings.ui.SettingsGroup
 import app.gamenative.ui.component.settings.SettingsMenuLink
 import app.gamenative.ui.component.settings.SettingsSwitch
@@ -146,14 +146,14 @@ private fun SteamAccounts() {
                         if (SteamService.switchAccount(name.ifEmpty { null })) {
                             AppUtils.restartApplication(context)
                         } else {
-                            Toast.makeText(context, R.string.steam_account_busy, Toast.LENGTH_LONG).show()
+                            SnackbarManager.show(context.getString(R.string.steam_account_busy))
                         }
                     }
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                Toast.makeText(context, R.string.steam_account_error, Toast.LENGTH_LONG).show()
+                SnackbarManager.show(context.getString(R.string.steam_account_error))
             } finally {
                 busy = false
             }
