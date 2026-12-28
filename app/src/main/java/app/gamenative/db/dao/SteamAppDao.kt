@@ -153,6 +153,12 @@ interface SteamAppDao {
     @Query("SELECT steam_app.* FROM steam_app INNER JOIN app_info ON steam_app.id = app_info.id WHERE app_info.is_downloaded = 1 ORDER BY steam_app.name ASC")
     suspend fun getInstalledGames(): List<SteamApp>
 
+    @Query("SELECT steam_app.* FROM steam_app JOIN app_info USING(id) WHERE app_info.is_downloaded = 1")
+    fun observeInstalledGames(): Flow<List<SteamApp>>
+
+    @Query("DELETE FROM steam_app WHERE id NOT IN (SELECT id FROM app_info)")
+    suspend fun deleteUninstalledApps()
+
     @Query("SELECT * FROM steam_app AS app WHERE dlc_for_app_id = :appId AND depots <> '{}' AND " +
             " EXISTS (" +
             "   SELECT * FROM steam_license AS license " +

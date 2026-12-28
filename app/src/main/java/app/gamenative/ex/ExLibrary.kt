@@ -2,6 +2,7 @@ package app.gamenative.ex
 
 import app.gamenative.ex.hubcap.HubcapRepository
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import android.content.Context
 import app.gamenative.data.SteamApp
 import app.gamenative.db.dao.SteamAppDao
@@ -11,6 +12,9 @@ internal class ExLibrary(private val context: Context, private val steamAppDao: 
     @Volatile var hubcapRegisteredAppIds: Set<Int> = emptySet()
         private set
     @Volatile var hubcapSourceAppIds: Set<Int> = emptySet()
+        private set
+
+    @Volatile var installedAppIds: Set<Int> = emptySet()
         private set
 
     fun refresh(appId: Int, base: SteamApp): SteamApp =
@@ -26,9 +30,11 @@ internal class ExLibrary(private val context: Context, private val steamAppDao: 
     fun apps(includeExpired: Boolean) =
         combine(
             steamAppDao.getAllOwnedApps(includeExpired = includeExpired),
+            steamAppDao.observeInstalledGames().distinctUntilChanged(),
             HubcapRepository.get(context).registrations,
             ExIntegration.sourceChanges,
-        ) { owned, registered, _ ->
+        ) { owned, installed, registered, _ ->
+            installedAppIds = installed.map { it.id }.toSet()
             hubcapRegisteredAppIds = registered.map { it.appId }.toSet()
             hubcapSourceAppIds = registered.filter { ExIntegration.usesHubcap(context, it.appId) }
                 .map { it.appId }.toSet()
@@ -54,6 +60,6 @@ internal class ExLibrary(private val context: Context, private val steamAppDao: 
                 }
             }
             // Keep one identity for a title, regardless of which catalog supplied it.
-            (owned + additional).associateBy { it.id }.values.toList()
+            (owned + installed + additional).associateBy { it.id }.values.toList()
         }
 }
