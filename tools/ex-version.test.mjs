@@ -35,3 +35,12 @@ test('new upstream patch and minor releases start fresh', () => {
         assert.equal(nextVersion(upstream, history, true).version, upstream + '-ex.1');
     }
 });
+
+test('upstream prereleases retain their qualifier and count Ex tags separately', () => {
+    const preview = upstreamVersion('versionName = "1.4.3-prerelease"');
+    assert.equal(preview, '1.4.3-prerelease');
+    const history = ['1.4.3-prerelease-ex.1', '1.4.3-prerelease-ex.2-beta.3', '1.4.3-ex.5'].map(release);
+    assert.equal(nextVersion(preview, history, false).version, '1.4.3-prerelease-ex.2-beta.4');
+    assert.equal(nextVersion('1.4.3', history, false).version, '1.4.3-ex.6-beta.1');
+    assert.throws(() => upstreamVersion('versionName = "1.4.3-prerelease-ex.1"'));
+});
