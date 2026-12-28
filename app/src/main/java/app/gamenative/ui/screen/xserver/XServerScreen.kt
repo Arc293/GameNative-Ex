@@ -77,6 +77,7 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -205,6 +206,7 @@ import app.gamenative.utils.OptimizeState
 import app.gamenative.utils.PhysXLayout
 import app.gamenative.utils.SteamUtils
 import app.gamenative.utils.VcSideBySide
+import app.gamenative.utils.WineComputerName
 import app.gamenative.utils.WineMono
 import app.gamenative.utils.WineMsiCache
 import app.gamenative.utils.downloader.WinComponentDownloader
@@ -442,6 +444,12 @@ internal fun parseScreenSize(screenSize: String): Pair<Int, Int>? {
     val height = parts[1].trim().toIntOrNull() ?: return null
     if (width <= 0 || height <= 0) return null
     return width to height
+}
+
+/** Pixels a landscape session is lifted by when the soft keyboard is up: just enough for the last touched point (in the view's own coordinates) to clear the keyboard, never more than the keyboard's height; portrait layouts keep their own arrangement. */
+internal fun landscapeImeShift(isPortrait: Boolean, imeBottom: Int, touchY: Int, viewHeight: Int): Int {
+    if (isPortrait || imeBottom <= 0) return 0
+    return (touchY - (viewHeight - imeBottom)).coerceIn(0, imeBottom)
 }
 
 internal fun portraitGameHostHeight(
@@ -742,13 +750,6 @@ fun XServerScreen(
     var showPlayingBlockedDialog by rememberSaveable { mutableStateOf(false) }
     var playingBlockedRemoteName by rememberSaveable { mutableStateOf<String?>(null) }
     var steamHostFailure by remember { mutableStateOf<String?>(null) }
-    fun shouldShowMouseCursor(): Boolean {
-        return !container.isDisableMouseInput &&
-            (!container.isTouchscreenMode || ui.currentGestureConfig.showCursorInTouchscreenMode)
-    }
-    fun applyMouseCursorVisibility() {
-        ui.xServerView?.renderer?.setCursorVisible(shouldShowMouseCursor())
-    }
     val clickHighlightPoints = remember { mutableStateListOf<app.gamenative.ui.component.HighlightPoint>() }
     val shouldTrackDisplayedFrames = remember { AtomicBoolean(false) }
     var fpsLimiterEnabled by rememberSaveable(container.id) { mutableStateOf(initialFpsLimiterEnabled(container)) }
@@ -781,7 +782,7 @@ fun XServerScreen(
     val performanceHudTouchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
     // Pre-install steps and opening the container run on X11; a game follows the container's choice.
     val sessionDisplay = rememberSaveable(container.id, bootToContainer) {
-        if (bootToContainer || resolveDisplayX11(container) ||
+        if (bootToContainer || resolveDisplayX11(container) || !GameNativeDrm.isLoaded ||
             PreInstallSteps.hasPendingSteps(
                 container,
                 appId,
@@ -795,6 +796,18 @@ fun XServerScreen(
     }
     val isX11Display = sessionDisplay == SessionDisplay.X11
     val isGamescopeSession = sessionDisplay == SessionDisplay.GAMESCOPE
+    fun shouldShowMouseCursor(): Boolean {
+        return !container.isDisableMouseInput &&
+            (!container.isTouchscreenMode || ui.currentGestureConfig.showCursorInTouchscreenMode)
+    }
+    fun setMouseCursorVisible(visible: Boolean) {
+        ui.xServerView?.renderer?.setCursorVisible(visible)
+        // Gamescope draws the cursor into its own frame, so it has to be told too.
+        if (isGamescopeSession) GamescopeCommandQueue.setCursorVisible(visible)
+    }
+    fun applyMouseCursorVisibility() {
+        setMouseCursorVisible(shouldShowMouseCursor())
+    }
 
     // Use a central fpsProvider for 2 call sites
     val fpsProvider: () -> Float = {
@@ -1345,14 +1358,9 @@ fun XServerScreen(
             if (anchor.windowToken != null) {
                 val show = {
                     if (PrefManager.usageAnalyticsEnabled) PostHog.capture(event = analyticsEvent)
-                    val isExternalDisplaySession =
-                        (anchor.display?.displayId ?: Display.DEFAULT_DISPLAY) != Display.DEFAULT_DISPLAY
-
-                    if (isExternalDisplaySession) {
-                        ui.imeInputReceiver?.showKeyboard() ?: imm.toggleSoftInput(InputMethodManager.SHOW_FORCED, 0)
-                    } else {
-                        imm.toggleSoftInput(InputMethodManager.SHOW_FORCED, 0)
-                    }
+                    // The receiver is an editor: it gives the IME an EditorInfo (a plain text field), without
+                    // which the keyboard opens in raw key mode and hides its language switch.
+                    ui.imeInputReceiver?.showKeyboard() ?: imm.toggleSoftInput(InputMethodManager.SHOW_FORCED, 0)
                 }
                 if (Build.VERSION.SDK_INT > 29) {
                     anchor.postDelayed({ show() }, 500)  // Pixel/Android-12+ quirk
@@ -1452,7 +1460,7 @@ fun XServerScreen(
                 container.saveData()
                 PluviaApp.touchpadView?.setTouchscreenMouseDisabled(newValue)
                 if (newValue) {
-                    ui.xServerView?.renderer?.setCursorVisible(false)
+                    setMouseCursorVisible(false)
                 } else {
                     applyMouseCursorVisibility()
                 }
@@ -2072,12 +2080,23 @@ fun XServerScreen(
     }
 
     val isPortrait = container.isPortraitMode
+    val density = LocalDensity.current
+    val imeInsets = androidx.compose.foundation.layout.WindowInsets.ime
     // var launchedView by rememberSaveable { mutableStateOf(false) }
     Box(modifier = Modifier.fillMaxSize()) {
         key(isPortrait) {
         AndroidView(
         modifier = Modifier
             .fillMaxSize()
+            .offset {
+                val imeShift = landscapeImeShift(
+                    isPortrait,
+                    imeInsets.getBottom(density),
+                    ui.lastTouchY,
+                    view.height,
+                )
+                IntOffset(0, -imeShift)
+            }
             .pointerHoverIcon(PointerIcon.Default)
             .pointerInteropFilter { event ->
                 val hud = ui.performanceHudView
@@ -2153,6 +2172,8 @@ fun XServerScreen(
                         }
                     }
                 }
+
+                if (event.actionMasked == MotionEvent.ACTION_DOWN) ui.lastTouchY = event.y.toInt()
 
                 val radialMenuHandled = PluviaApp.radialMenuCoordinator?.onHostTouchEvent(event) == true
                 if (radialMenuHandled) return@pointerInteropFilter true
@@ -2293,14 +2314,8 @@ fun XServerScreen(
                     val anchor = PluviaApp.touchpadView ?: return@setShowKeyboardCallback
                     anchor.post {
                         if (anchor.windowToken == null) return@post
-                        val isExternalDisplaySession =
-                            (anchor.display?.displayId ?: android.view.Display.DEFAULT_DISPLAY) != android.view.Display.DEFAULT_DISPLAY
-                        if (isExternalDisplaySession) {
-                            ui.imeInputReceiver?.showKeyboard()
-                                ?: imm.toggleSoftInput(InputMethodManager.SHOW_FORCED, 0)
-                        } else {
-                            imm.toggleSoftInput(InputMethodManager.SHOW_FORCED, 0)
-                        }
+                        ui.imeInputReceiver?.showKeyboard()
+                            ?: imm.toggleSoftInput(InputMethodManager.SHOW_FORCED, 0)
                     }
                 }
 
@@ -2427,7 +2442,7 @@ fun XServerScreen(
 
                         override fun onUpdateWindowContent(window: Window) {
                             if (!xServerState.value.winStarted && window.isApplicationWindow()) {
-                                if (shouldShowMouseCursor()) renderer?.setCursorVisible(true)
+                                if (shouldShowMouseCursor()) setMouseCursorVisible(true)
                                 xServerState.value.winStarted = true
                             }
                             if (!getxServer().isFlatPresentationEnabled) return
@@ -2590,18 +2605,31 @@ fun XServerScreen(
                             RedistComponents.applyForLaunch(container, appId)
 
                             BootProgress.phase(BootProgress.Phase.WINE_FILES)
-                            runBlocking {
-                                setupWineSystemFiles(
-                                    context,
-                                    firstTimeBoot,
-                                    ui.xServerView!!.getxServer().screenInfo,
-                                    xServerState,
-                                    container,
-                                    containerManager,
-                                    envVars,
-                                    contentsManager,
-                                    onExtractFileListener,
-                                    gameSession = !bootToContainer,
+                            // Read before the prefix's registry files can be replaced from a template.
+                            val systemRegFile = File(container.rootDir, ".wine/system.reg")
+                            val computerName = WineComputerName.storedName(systemRegFile)
+                            try {
+                                runBlocking {
+                                    setupWineSystemFiles(
+                                        context,
+                                        firstTimeBoot,
+                                        ui.xServerView!!.getxServer().screenInfo,
+                                        xServerState,
+                                        container,
+                                        containerManager,
+                                        envVars,
+                                        contentsManager,
+                                        onExtractFileListener,
+                                        gameSession = !bootToContainer,
+                                    )
+                                }
+                            } finally {
+                                // After the registry files are in place, and before anything boots Wine. Also when
+                                // setup fails, so the next launch does not read the template's name as the stored one.
+                                WineComputerName.keepStoredName(
+                                    File(container.rootDir, ".wine/user.reg"),
+                                    systemRegFile,
+                                    computerName,
                                 )
                             }
                             if (isGamescopeSession) {
@@ -5875,7 +5903,7 @@ private fun exit(
     // The panel listener is session-wide, so both display types drop it here.
     releasePanelRefreshListener()
 
-    GameNativeDrm.nativeStop()
+    if (GameNativeDrm.isLoaded) GameNativeDrm.nativeStop()
     PluviaApp.shutdownEnvironment()
     EaLaunchSupport.stop()
 
@@ -6816,7 +6844,13 @@ private suspend fun extractDXWrapperFiles(
                 )!!.dxvk,
             )
             Timber.i("Extracting DXVK/D8VK DLLs for dxwrapper: $dxwrapper")
-            val restored = if (vkd3d == null) arrayOf("d3d12.dll", "d3d12core.dll", "ddraw.dll") else arrayOf("ddraw.dll")
+            // DXVK 2.x ships no d3d10.dll / d3d10_1.dll: put Wine's back so a 1.x copy left from an earlier
+            // version does not import D3D10CoreCreateDevice@20 from the new d3d10core.dll. A 1.x package overwrites them again.
+            val restored = if (vkd3d == null) {
+                arrayOf("d3d10.dll", "d3d10_1.dll", "d3d12.dll", "d3d12core.dll", "ddraw.dll")
+            } else {
+                arrayOf("d3d10.dll", "d3d10_1.dll", "ddraw.dll")
+            }
             restoreOriginalDllFiles(context, container, containerManager, imageFs, *restored)
             val dxvkFallback = ManifestComponentHelper.bundledDxvkFallback(
                 dxvk.substringAfter('-'), vkd3d != null, DefaultVersion.DXVK_BUNDLED,

@@ -1201,8 +1201,8 @@
     <string name="membership_plans_from">Piani da $5/mese</string>
     <string name="membership_plans_from_priced">Piani da %1$s/mese</string>
     <plurals name="membership_ai_fixes">
-        <item quantity="one">Risposte, follow-up e %1$d correzione personalizzata al mese</item>
-        <item quantity="other">Risposte, follow-up e %1$d correzioni personalizzate al mese</item>
+        <item quantity="one">Risposte, follow-up, %1$d correzione personalizzata al mese</item>
+        <item quantity="other">Risposte, follow-up, %1$d correzioni personalizzate al mese</item>
     </plurals>
     <string name="membership_ai_trial_used">Analisi gratuita usata</string>
     <string name="membership_sheet_title">La tua iscrizione</string>
@@ -1784,7 +1784,6 @@
     <string name="game_options_help_info">Aiuto &amp; info</string>
 
     <!-- System Menu -->
-    <string name="press_b_to_close">Premi B per chiudere</string>
     <string name="menu">Menu</string>
 
     <!-- Gamepad Actions -->
@@ -3566,6 +3565,8 @@
     <string name="html5_optin_install_path_unresolvable">L\'attivazione HTML5 non è riuscita a risolvere il percorso di installazione.</string>
     <string name="html5_engine_changed">Motore di %1$s aggiornato: %2$s → %3$s. Configurazione del contenitore aggiornata.</string>
     <string name="html5_switch_hint">Usa HTML5 per prestazioni migliori (beta)</string>
+    <string name="component_update_title">Componenti più recenti · Aggiorna</string>
+    <string name="component_update_done">Componenti aggiornati.</string>
     <string name="html5_runtime_graphics_alloc_failure">Impossibile allocare risorse grafiche a questo titolo in modalità HTML5. Prova a passare a Wine nelle impostazioni del contenitore.</string>
     <string name="library_runtime_label">Runtime</string>
     <string name="library_runtime_value_webview">WebView</string>

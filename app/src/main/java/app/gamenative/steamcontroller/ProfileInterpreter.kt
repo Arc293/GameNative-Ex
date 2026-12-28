@@ -98,12 +98,15 @@ class ProfileInterpreter(
     }
 
     private companion object {
+        /** Cross Gate dead-diagonal band (normalized). Steam hides Overlap Region for Cross Gate, so it's fixed. */
+        const val CROSS_GATE_BAND = 4000f / 32768f
         /** Pad-mouse cursor tuning for menu/editor capture: raw-unit rest deadzone + pad-units→pixels gain. */
         const val NAV_CURSOR_FLOOR = 80f
         const val NAV_CURSOR_GAIN = 0.06f
         const val NAV_CURSOR_TICK_PX = 110f  // detent-tick spacing (px of cursor travel); higher = fewer ticks so the click stands out
         /** Raw gyro rotation-speed reference at which acceleration reaches full [GyroAccel.gain]. Tuned on-device. */
         const val GYRO_ACCEL_REF = 8000f
+        private val ZERO2 = floatArrayOf(0f, 0f)
         /** Held-d-pad menu nav auto-repeat: initial delay, then per-step interval (ms). */
         const val NAV_REPEAT_DELAY_MS = 400L
         const val NAV_REPEAT_INTERVAL_MS = 130L
@@ -134,6 +137,11 @@ class ProfileInterpreter(
     // GyroActivation.TOGGLE state: persistent on/off flipped on each gate press edge.
     private var gyroToggleOn = false
     private var gyroTogglePrevOpen = false
+    // Gravity estimate + laser angle for the 3DOF→2D conversion styles (fed every gyro frame, gated or not).
+    private val gyroSpace = GyroSpaceTracker()
+    // Sub-pixel carry for the Dots-per-360 gyro mouse.
+    private var gyroRemX = 0f
+    private var gyroRemY = 0f
 
     // ---- timed scheduler (per-binding delays + macro playback) ----
     // A queue of press/release ops due at an absolute clock time. Drained each frame. Keys/mouse go straight to the
@@ -179,6 +187,12 @@ class ProfileInterpreter(
     }
 
     private fun clearScheduled() {
+        // A macro whose press already went out still owes its release: send the releases, drop the rest.
+        val pendingPress = HashSet<ScOutput>(); val owed = LinkedHashSet<ScOutput>()
+        for (op in scheduled.sortedBy { it.dueMs }) {
+            if (op.press) pendingPress.add(op.out) else if (!pendingPress.remove(op.out)) owed.add(op.out)
+        }
+        for (o in owed) releaseOutput(o)
         scheduled.clear(); macroBtns = 0; for (i in 0..3) macroDpad[i] = false
     }
 
@@ -227,12 +241,16 @@ class ProfileInterpreter(
         // Sub-pixel remainder for pad-mouse so slow drags aren't lost to integer truncation.
         var accumX = 0f
         var accumY = 0f
+        var asJoyLastMs = 0L
         // EMA state for the optional motion low-pass (Touchpad smoothing).
         var smoothX = 0f
         var smoothY = 0f
         var gridCell = -1
         var scrollAccum = 0
-        var dpadMask = 0
+        /** Outputs a d-pad / Button Pad mode currently holds (see [driveOutputs]). */
+        var held: Set<ScOutput> = emptySet()
+        /** The mode seen last report; a change releases what the old mode held and resets its motion state. */
+        var lastMode: PadMode? = null
         // Single-button pad: currently-pressed output (so we can release it). null = not pressed.
         var singlePressed: ScOutput? = null
         // Directional-swipe: anchor the flick is measured from (re-set each fresh touch), + last-fired dir gate.
@@ -269,6 +287,8 @@ class ProfileInterpreter(
         if (prevCapturing && !capturing) uiBridge.hideCursor()
         prevCapturing = capturing
         if (capturing) {
+            haptics?.syncTriggers(s, profile.haptics)
+            gyroSpace.idle(s)
             handleMenuNav(s)
             prevButtons = s.buttons
             return
@@ -279,6 +299,8 @@ class ProfileInterpreter(
         // and normal mapping/gamepad output is suppressed.
         handleKeyboardToggle(s)
         if (keyboard.active) {
+            haptics?.syncTriggers(s, profile.haptics)
+            gyroSpace.idle(s)
             keyboard.update(s)
             prevButtons = s.buttons
             return
@@ -287,6 +309,7 @@ class ProfileInterpreter(
         // Open the QuickMenu on the press edge of an [ScOutput.OpenQuickMenu] binding (default: Steam button). Once
         // open, the menu-capture branch above handles navigation; freeze the pad neutral and bail this frame.
         if (handleOpenQuickMenu(s)) {
+            gyroSpace.idle(s)
             neutralizeGamepad()
             prevButtons = s.buttons
             return
@@ -347,7 +370,9 @@ class ProfileInterpreter(
 
 
         // ---- regenerate trackpad haptics (profile-driven feel) ----
-        haptics?.update(s, prevButtons, p.haptics)
+        haptics?.update(s, prevButtons, p.haptics,
+            leftStyle = if (p.leftPad is PadMode.ScrollWheel) TritonHaptics.TickStyle.ROTARY else TritonHaptics.TickStyle.DISTANCE,
+            rightStyle = if (p.rightPad is PadMode.ScrollWheel) TritonHaptics.TickStyle.ROTARY else TritonHaptics.TickStyle.DISTANCE)
 
         prevButtons = s.buttons
     }
@@ -356,10 +381,14 @@ class ProfileInterpreter(
     private fun falling(s: TritonState, bit: Int) = (s.buttons and bit) == 0 && (prevButtons and bit) != 0
 
     /** Toggle the on-screen keyboard on the press edge of any [ScOutput.ShowKeyboard] binding (honored even while
-     *  the keyboard is open, so the same button closes it). On open, the virtual pad is frozen at neutral. */
+     *  the keyboard is open, so the same button closes it). On open, the virtual pad is frozen at neutral.
+     *  A Quick-Access button used as a gyro gate is reserved for it: the default profile binds it to the keyboard and
+     *  the editor can't unbind it, so otherwise the gate could never aim. */
     private fun handleKeyboardToggle(s: TritonState) {
+        val qamIsGate = gyroGateMask(profile.gyro) and TritonProtocol.BTN_QAM != 0
         var hasBinding = false
         for ((bit, b) in profile.buttons) {
+            if (bit == TritonProtocol.BTN_QAM && qamIsGate) continue
             if (b.output is ScOutput.ShowKeyboard) {
                 hasBinding = true
                 if (rising(s, bit)) { toggleKeyboard(); return }
@@ -368,7 +397,7 @@ class ProfileInterpreter(
         // Global fallback: if the active profile binds the keyboard nowhere AND the "..." Quick-Access (3-dots)
         // button is otherwise unbound, let it toggle the keyboard — so per-game .vdf configs that omit
         // SHOW_KEYBOARD (e.g. ToME4) still get the on-screen keyboard.
-        if (!hasBinding && !profile.buttons.containsKey(TritonProtocol.BTN_QAM) && rising(s, TritonProtocol.BTN_QAM)) {
+        if (!hasBinding && !qamIsGate && !profile.buttons.containsKey(TritonProtocol.BTN_QAM) && rising(s, TritonProtocol.BTN_QAM)) {
             toggleKeyboard()
         }
     }
@@ -638,6 +667,8 @@ class ProfileInterpreter(
     private fun pulse(out: ScOutput) { pressOutput(out); releaseOutput(out) }
 
     private fun applyStick(mode: StickMode, rawX: Int, rawY: Int, clicked: Boolean, touched: Boolean, menuRt: MenuRuntime, menuId: String) {
+        // Left the d-pad mode (set switch / mode shift): let go of what it held.
+        if (mode !is StickMode.DPad && menuRt.held.isNotEmpty()) menuRt.held = driveOutputs(emptySet(), menuRt.held)
         when (mode) {
             is StickMode.RadialMenu -> driveMenu(
                 stickMag(rawX, rawY) >= mode.deadzone, touched, clicked, rawX, rawY,
@@ -708,6 +739,17 @@ class ProfileInterpreter(
     }
 
     private fun applyPad(mode: PadMode, rt: PadRuntime, s: TritonState, touchBit: Int, clickBit: Int, x: Int, y: Int, menuId: String) {
+        if (mode != rt.lastMode) { // action set / mode shift changed this pad: let go of the old mode's outputs
+            rt.held = driveOutputs(emptySet(), rt.held)
+            rt.lastMode?.let { releaseGridCell(it, rt) }
+            if (rt.singlePressed != null) { releaseOutput(rt.singlePressed); rt.singlePressed = null }
+            (rt.lastMode as? PadMode.RadialMenu)?.let { if (rt.menu.heldSlot >= 0) releaseHeldIfContinuous(it.slots, rt.menu.heldSlot) }
+            (rt.lastMode as? PadMode.TouchMenu)?.let { if (rt.menu.heldSlot >= 0) releaseHeldIfContinuous(it.slots, rt.menu.heldSlot) }
+            if (rt.menu.active) hideMenu()
+            rt.menu.slot = -1; rt.menu.active = false; rt.menu.heldSlot = -1
+            rt.mouseActive = false
+            rt.lastMode = mode
+        }
         when (mode) {
             PadMode.None -> {
                 rt.mouseActive = false; releaseGridCell(mode, rt)
@@ -722,16 +764,18 @@ class ProfileInterpreter(
             is PadMode.DirectionalSwipe -> applyPadSwipe(mode, rt, s.has(touchBit), x, y)
             is PadMode.ButtonPadGrid -> applyPadGrid(mode, rt, s.has(if (mode.onClick) clickBit else touchBit), x, y)
             is PadMode.DPad -> applyPadDpad(mode, rt, s.has(touchBit), x, y)
+            is PadMode.ButtonPad -> applyPadButtons(mode, rt, s.has(if (mode.requiresClick) clickBit else touchBit), x, y)
             is PadMode.ScrollWheel -> applyPadScroll(mode, rt, s.has(touchBit), y)
             is PadMode.Joystick -> applyPadJoystick(mode, s.has(touchBit), x, y)
             is PadMode.MouseJoystick -> applyPadMouseJoystick(mode, s.has(touchBit), x, y)
+            is PadMode.AsJoystick -> applyPadAsJoystick(mode, rt, s.has(touchBit), x, y)
             is PadMode.RadialMenu -> driveMenu(s.has(touchBit), s.has(touchBit), s.has(clickBit), x, y, mode.slots, ScMenuSpec.Kind.RADIAL, 0, 0, mode.activation, mode.onClick, rt.menu, center = mode.center, directional = mode.directional, menuId = menuId)
             is PadMode.TouchMenu -> driveMenu(s.has(touchBit), s.has(touchBit), s.has(clickBit), x, y, mode.slots, ScMenuSpec.Kind.GRID, mode.cols, mode.rows, mode.activation, mode.onClick, rt.menu, menuId = menuId)
         }
     }
 
     // ---- shared Radial/Touch menu engine (pad- or stick-driven) ----
-    private class MenuRuntime { var slot = -1; var active = false; var shown = false; var heldSlot = -1; var lastFire = 0L; var committed = false; var dpadMask = 0 }
+    private class MenuRuntime { var slot = -1; var active = false; var shown = false; var heldSlot = -1; var lastFire = 0L; var committed = false; var held: Set<ScOutput> = emptySet() }
 
     /**
      * Drive a Radial/Touch menu from any 2D source. [active] = the source is engaged (pad touched / stick deflected
@@ -846,9 +890,23 @@ class ProfileInterpreter(
      *  bit3=right; +cy = up). See [DpadLayout]. */
     private fun dpadMask(cx: Float, cy: Float, deadzone: Float, layout: DpadLayout, overlap: Float): Int {
         val ax = abs(cx); val ay = abs(cy)
-        if (ax < deadzone && ay < deadzone) return 0
+        if ((ax < deadzone && ay < deadzone) || (ax == 0f && ay == 0f)) return 0 // centre is neutral even with no deadzone
+        val vert = if (cy > 0) 0x1 else 0x2
+        val horiz = if (cx < 0) 0x4 else 0x8
         return when (layout) {
-            DpadLayout.EIGHT_WAY, DpadLayout.ANALOG_EMU -> {
+            DpadLayout.EIGHT_WAY -> {
+                // Steam "Overlap Region": the angular band around each diagonal that presses both directions.
+                // overlap 2000/32768 ≈ ±5.5° (almost 4-way) .. 16000/32768 ≈ ±44° (diagonal unless dead on a
+                // cardinal); default 4000 ≈ ±11°. Model taken from Steam's setting description, not yet oracle-checked.
+                val angle = Math.toDegrees(kotlin.math.atan2(ay, ax).toDouble()) // 0 = horizontal, 90 = vertical
+                when {
+                    abs(angle - 45.0) < overlap * 90.0 -> vert or horiz
+                    angle > 45.0 -> vert
+                    else -> horiz
+                }
+            }
+            DpadLayout.ANALOG_EMU -> {
+                // Steam pulses an analog stick here; we have no analog path for key binds, so each axis fires on its own.
                 var m = 0
                 if (cy > deadzone) m = m or 0x1
                 if (cy < -deadzone) m = m or 0x2
@@ -857,35 +915,61 @@ class ProfileInterpreter(
                 m
             }
             DpadLayout.FOUR_WAY, DpadLayout.CROSS_GATE -> {
-                // Cross gate: near-diagonals (the two axes close in magnitude) press nothing.
-                if (layout == DpadLayout.CROSS_GATE && abs(ay - ax) < overlap) return 0
-                if (ay >= ax) { if (cy > 0) 0x1 else 0x2 } else { if (cx < 0) 0x4 else 0x8 }
+                // Cross gate: near-diagonals press nothing. Steam hides Overlap Region for this layout, so the band is
+                // a fixed width, not the config's overlap_region.
+                if (layout == DpadLayout.CROSS_GATE && abs(ay - ax) < CROSS_GATE_BAND) return 0
+                if (ay >= ax) vert else horiz
             }
         }
     }
 
     /** d-pad: edge-press [outs] as the mask changes; returns the new mask (store it back). [cx]/[cy] = normalized
      *  deflection (+Y up); [active]=false forces neutral (e.g. pad lifted). */
-    private fun driveDpad(cx: Float, cy: Float, active: Boolean, deadzone: Float, layout: DpadLayout, overlap: Float, outs: Array<ScOutput>, prevMask: Int): Int {
-        val mask = if (!active) 0 else dpadMask(cx, cy, deadzone, layout, overlap)
-        if (mask == prevMask) return mask
-        for (i in 0..3) {
-            val bit = 1 shl i
-            if (mask and bit != 0 && prevMask and bit == 0) pressOutput(outs[i])
-            if (mask and bit == 0 && prevMask and bit != 0) releaseOutput(outs[i])
+    private fun driveDpad(cx: Float, cy: Float, active: Boolean, deadzone: Float, layout: DpadLayout, overlap: Float, outs: Array<ScOutput>, held: Set<ScOutput>): Set<ScOutput> =
+        driveOutputs(maskOutputs(if (!active) 0 else dpadMask(cx, cy, deadzone, layout, overlap), outs), held)
+
+    /** The outputs of the set bits of a 4-direction [mask] (bit0 up, 1 down, 2 left, 3 right). */
+    private fun maskOutputs(mask: Int, outs: Array<ScOutput>): Set<ScOutput> =
+        if (mask == 0) emptySet() else buildSet { for (i in 0..3) if (mask and (1 shl i) != 0) add(outs[i]) }
+
+    /** Hold exactly [want]: press what is new, release what is gone, each distinct output once (two directions bound
+     *  to one key keep it held while either is active). Gamepad buttons and d-pad are level outputs, set every report
+     *  (gp is cleared each report); macros play on the press edge. Returns the new held set (store it back). */
+    private fun driveOutputs(want: Set<ScOutput>, held: Set<ScOutput>): Set<ScOutput> {
+        // Releases first, so Shift+W -> Shift+D lets go of Shift+W before pressing Shift+D (Shift ends up held).
+        for (o in held) if (o !in want) releaseOutput(o)
+        for (o in want) when (o) {
+            is ScOutput.GamepadButton -> gp.setPressed(o.idx, true)
+            is ScOutput.GamepadDpad -> gp.dpad[o.index] = true
+            is ScOutput.Macro -> if (o !in held) playMacro(o, clock())
+            else -> if (o !in held) pressOutput(o)
         }
-        return mask
+        return want
     }
 
     private fun applyPadDpad(mode: PadMode.DPad, rt: PadRuntime, touched: Boolean, x: Int, y: Int) {
-        rt.dpadMask = driveDpad(x / 32768f, y / 32768f, touched, mode.deadzone, mode.layout, mode.overlap,
-            arrayOf(mode.up, mode.down, mode.left, mode.right), rt.dpadMask)
+        rt.held = driveDpad(x / 32768f, y / 32768f, touched, mode.deadzone, mode.layout, mode.overlap,
+            arrayOf(mode.up, mode.down, mode.left, mode.right), rt.held)
+    }
+
+    /** Button Pad: press each virtual button whose circle contains the finger (bit0 up, 1 down, 2 left, 3 right). */
+    private fun applyPadButtons(mode: PadMode.ButtonPad, rt: PadRuntime, engaged: Boolean, x: Int, y: Int) {
+        var mask = 0
+        if (engaged) {
+            val r = mode.radius.toFloat(); val d = mode.distance.toFloat()
+            val fx = x.toFloat(); val fy = y.toFloat() // pad +Y up
+            if (hypot(fx, fy - d) <= r) mask = mask or 0x1
+            if (hypot(fx, fy + d) <= r) mask = mask or 0x2
+            if (hypot(fx + d, fy) <= r) mask = mask or 0x4
+            if (hypot(fx - d, fy) <= r) mask = mask or 0x8
+        }
+        rt.held = driveOutputs(maskOutputs(mask, arrayOf(mode.up, mode.down, mode.left, mode.right)), rt.held)
     }
 
     /** Stick as a d-pad: always live (deflection past the deadzone presses a direction; recenters to neutral). */
     private fun applyStickDpad(mode: StickMode.DPad, rawX: Int, rawY: Int, rt: MenuRuntime) {
-        rt.dpadMask = driveDpad(rawX / 32768f, rawY / 32768f, active = true, mode.deadzone, mode.layout, mode.overlap,
-            arrayOf(mode.up, mode.down, mode.left, mode.right), rt.dpadMask)
+        rt.held = driveDpad(rawX / 32768f, rawY / 32768f, active = true, mode.deadzone, mode.layout, mode.overlap,
+            arrayOf(mode.up, mode.down, mode.left, mode.right), rt.held)
     }
 
     /** Scroll wheel: accumulate vertical travel; each [step] units emits one wheel click. */
@@ -931,8 +1015,9 @@ class ProfileInterpreter(
     /** Pad-as-joystick: the finger's absolute position = stick deflection while touched; recenters (zero) on lift.
      *  Same curve/deadzone math as a physical stick ([applyStick]'s JoystickMove branch). */
     private fun applyPadJoystick(mode: PadMode.Joystick, touched: Boolean, x: Int, y: Int) {
-        val vx = if (touched) axisCurved(x, mode.deadzone, mode.curve) else 0f
-        val vy = if (touched) axisCurved(if (mode.invertY) -y else y, mode.deadzone, mode.curve) else 0f
+        if (!touched) return // untouched pad leaves the stick to the physical stick / gyro (gp is zeroed each report)
+        val vx = axisCurved(x, mode.deadzone, mode.curve)
+        val vy = axisCurved(if (mode.invertY) -y else y, mode.deadzone, mode.curve)
         if (mode.stick == Stick.LEFT) { gp.thumbLX = vx; gp.thumbLY = vy } else { gp.thumbRX = vx; gp.thumbRY = vy }
     }
 
@@ -946,6 +1031,25 @@ class ProfileInterpreter(
         val dx = (nx * mode.sensitivity).toInt()
         val dy = ((if (mode.invertY) ny else -ny) * mode.sensitivity).toInt() // screen Y grows downward
         if (dx != 0 || dy != 0) sink.mouseMove(dx, dy)
+    }
+
+    /** As Joystick: finger velocity (pad units/s) → stick deflection, scaled so [PadMode.AsJoystick.fullSpeed] is full
+     *  tilt. Recentres when the finger rests (moves less than the jitter floor) or lifts. */
+    private fun applyPadAsJoystick(mode: PadMode.AsJoystick, rt: PadRuntime, touched: Boolean, x: Int, y: Int) {
+        val now = clock()
+        var vx = 0f; var vy = 0f
+        if (touched && rt.mouseActive) {
+            val dt = (now - rt.asJoyLastMs).coerceAtLeast(1L) / 1000f
+            val dx = (x - rt.lastX).toFloat(); val dy = (y - rt.lastY).toFloat()
+            if (hypot(dx, dy) > mode.jitterFloor) {
+                val k = mode.sensitivity / (mode.fullSpeed * dt)
+                vx = (dx * k).coerceIn(-1f, 1f)
+                vy = ((if (mode.invertY) -dy else dy) * k).coerceIn(-1f, 1f) // pad +Y up = XInput +Y up
+            }
+        }
+        rt.mouseActive = touched; rt.lastX = x; rt.lastY = y; rt.asJoyLastMs = now
+        if (!touched) return // untouched pad leaves the stick to the physical stick / gyro (gp is zeroed each report)
+        if (mode.stick == Stick.LEFT) { gp.thumbLX = vx; gp.thumbLY = vy } else { gp.thumbRX = vx; gp.thumbRY = vy }
     }
 
     /** Single-button pad: whole surface = one button, pressed while touched/clicked, released on lift. */
@@ -1063,41 +1167,23 @@ class ProfileInterpreter(
         }
     }
 
-    private fun gyroGateOpen(gate: GyroGate, s: TritonState): Boolean = when (gate) {
-        GyroGate.ALWAYS -> true
-        GyroGate.LEFT_GRIP -> s.has(TritonProtocol.BTN_LGRIP)
-        GyroGate.RIGHT_GRIP -> s.has(TritonProtocol.BTN_RGRIP)
-        GyroGate.EITHER_GRIP -> s.has(TritonProtocol.BTN_LGRIP) || s.has(TritonProtocol.BTN_RGRIP)
-        GyroGate.LEFT_PAD_TOUCH -> s.has(TritonProtocol.BTN_LPAD_TOUCH)
-        GyroGate.RIGHT_PAD_TOUCH -> s.has(TritonProtocol.BTN_RPAD_TOUCH)
-        GyroGate.LEFT_STICK_TOUCH -> s.has(TritonProtocol.BTN_LSTICK_TOUCH)
-        GyroGate.RIGHT_STICK_TOUCH -> s.has(TritonProtocol.BTN_RSTICK_TOUCH)
-        GyroGate.ANY_TOUCH -> s.has(TritonProtocol.BTN_LPAD_TOUCH) || s.has(TritonProtocol.BTN_RPAD_TOUCH) ||
-            s.has(TritonProtocol.BTN_LSTICK_TOUCH) || s.has(TritonProtocol.BTN_RSTICK_TOUCH)
-        GyroGate.ALL_TOUCH -> s.has(TritonProtocol.BTN_LPAD_TOUCH) && s.has(TritonProtocol.BTN_RPAD_TOUCH) &&
-            s.has(TritonProtocol.BTN_LSTICK_TOUCH) && s.has(TritonProtocol.BTN_RSTICK_TOUCH)
-        GyroGate.L4 -> s.has(TritonProtocol.BTN_L4)
-        GyroGate.L5 -> s.has(TritonProtocol.BTN_L5)
-        GyroGate.R4 -> s.has(TritonProtocol.BTN_R4)
-        GyroGate.R5 -> s.has(TritonProtocol.BTN_R5)
-        GyroGate.LEFT_BUMPER -> s.has(TritonProtocol.BTN_LBUMPER)
-        GyroGate.RIGHT_BUMPER -> s.has(TritonProtocol.BTN_RBUMPER)
-        GyroGate.A -> s.has(TritonProtocol.BTN_A)
-        GyroGate.B -> s.has(TritonProtocol.BTN_B)
-        GyroGate.X -> s.has(TritonProtocol.BTN_X)
-        GyroGate.Y -> s.has(TritonProtocol.BTN_Y)
-        GyroGate.L3 -> s.has(TritonProtocol.BTN_L3)
-        GyroGate.R3 -> s.has(TritonProtocol.BTN_R3)
+    /** The buttons a gyro mode's gate reads (0 = none). */
+    private fun gyroGateMask(mode: GyroMode): Int = when (mode) {
+        is GyroMode.Mouse -> if (mode.gate == GyroGate.CHORD) mode.gateChord else mode.gate.mask
+        is GyroMode.Joystick -> if (mode.gate == GyroGate.CHORD) mode.gateChord else mode.gate.mask
+        GyroMode.None -> 0
     }
 
-    /** Whether the gyro is aiming this frame, combining the [gate] input with its [activation] behavior:
-     *  ENABLE = while held, SUPPRESS = while NOT held, TOGGLE = flip on each press edge. */
-    private fun gyroActive(gate: GyroGate, activation: GyroActivation, s: TritonState): Boolean {
-        val open = gyroGateOpen(gate, s)
+    /** Whether the gyro is aiming this frame, combining the gate chord with its [activation] behavior:
+     *  ENABLE = while held, SUPPRESS = while NOT held, TOGGLE = flip on each press edge. A [GyroGate.CHORD] gate reads
+     *  its buttons from [chord]/[all]; every other gate is a fixed preset chord. No gate button = always on. */
+    private fun gyroActive(gate: GyroGate, chord: Int, all: Boolean, activation: GyroActivation, s: TritonState): Boolean {
+        val mask = if (gate == GyroGate.CHORD) chord else gate.mask
+        if (mask == 0) return true
+        val open = gyroChordHeld(s.buttons, mask, if (gate == GyroGate.CHORD) all else gate.all)
         return when (activation) {
             GyroActivation.ENABLE -> open
-            // ALWAYS has no gate button, so "suppress" has nothing to suppress with → gyro just stays on.
-            GyroActivation.SUPPRESS -> gate == GyroGate.ALWAYS || !open
+            GyroActivation.SUPPRESS -> !open
             GyroActivation.TOGGLE -> {
                 if (open && !gyroTogglePrevOpen) gyroToggleOn = !gyroToggleOn // flip on the press edge
                 gyroTogglePrevOpen = open
@@ -1116,18 +1202,34 @@ class ProfileInterpreter(
         return if (v < 0) -out else out
     }
 
+    /** Per-sample conversion bookkeeping: real dt from the IMU clock, and the gravity estimate for the styles that
+     *  need it (kept fresh while the gyro is gated off so it's ready the moment aiming starts). */
+    private fun gyroFrame(space: GyroSpace, s: TritonState): Float {
+        val dt = gyroSpace.dt(s)
+        gyroSpace.update(s, dt) // every sample, so a switch to Player/World Space starts from a current estimate
+        return dt
+    }
+
     private fun applyGyro(mode: GyroMode, s: TritonState) {
         when (mode) {
             is GyroMode.Mouse -> {
-                if (gyroActive(mode.gate, mode.activation, s)) {
+                val dt = gyroFrame(mode.space, s)
+                if (gyroActive(mode.gate, mode.gateChord, mode.gateAll, mode.activation, s)) {
                     // Natural default: yaw-right → aim-right, pitch-up → aim-up (negate the raw sign, which felt
                     // backwards on device). invertX/invertY flip each axis back.
                     val sx = if (mode.invertX) 1f else -1f
                     val sy = if (mode.invertY) 1f else -1f
-                    val gz = s.gyroZ.toFloat(); val gx = s.gyroX.toFloat()
+                    // Conversion style picks which rotation is "horizontal" (YAW = raw Z / raw X, the old behavior).
+                    // Laser Pointer moves a stateful angle, so convert() applies the speed deadzone before moving it.
+                    val hv = gyroSpace.convert(s, mode.space, mode.rollScale, mode.sampleAngle, dt, mode.speedDeadzone)
+                    val gz = hv[0]; val gx = hv[1]
                     val speed = hypot(gx, gz)                                   // rotation speed (raw units)
                     if (mode.speedDeadzone <= 0f || speed >= mode.speedDeadzone) { // below speed deadzone → no output
-                        var sens = mode.sensitivity
+                        // Base gain: Steam's natural-angle model (degrees turned × Degree Sensitivity × Dots per
+                        // 360° / 360 = pixels) when calibrated, else the legacy per-report raw sensitivity.
+                        var sens = if (mode.dotsPer360 > 0f) {
+                            GyroSpaceTracker.RAW_TO_DPS * dt * mode.degreeSens * mode.dotsPer360 / 360f
+                        } else mode.sensitivity
                         // Precision: below precisionSpeed, scale sensitivity down proportionally (fine aim).
                         if (mode.precisionSpeed > 0f && speed < mode.precisionSpeed) sens *= speed / mode.precisionSpeed
                         // Acceleration: scale sensitivity UP with speed (fast flicks turn further).
@@ -1135,33 +1237,45 @@ class ProfileInterpreter(
                         // H/V mixer: >0 reduces horizontal, <0 reduces vertical (0 = 1:1).
                         val hScale = if (mode.hvMixer > 0f) 1f - mode.hvMixer else 1f
                         val vScale = if (mode.hvMixer < 0f) 1f + mode.hvMixer else 1f
-                        val dx = (sx * gz * sens * hScale).toInt()
-                        val dy = (sy * gx * sens * vScale).toInt()
-                        if (dx != 0 || dy != 0) sink.mouseMove(dx, dy)
+                        if (mode.dotsPer360 > 0f) {
+                            // Carry the sub-pixel remainder so slow aim isn't truncated away.
+                            gyroRemX += sx * gz * sens * hScale
+                            gyroRemY += sy * gx * sens * vScale
+                            val dx = gyroRemX.toInt(); val dy = gyroRemY.toInt()
+                            gyroRemX -= dx; gyroRemY -= dy
+                            if (dx != 0 || dy != 0) sink.mouseMove(dx, dy)
+                        } else {
+                            val dx = (sx * gz * sens * hScale).toInt()
+                            val dy = (sy * gx * sens * vScale).toInt()
+                            if (dx != 0 || dy != 0) sink.mouseMove(dx, dy)
+                        }
                     }
-                }
+                } else gyroSpace.resetLaser()
             }
             is GyroMode.Joystick -> {
                 // ADDED on top of any physical stick when gated open (so gyro layers onto stick-look rather than
                 // fighting it); no-op when gated closed. Camera = rate→deflection (returns to center at rest);
                 // deflection = integrated angle→held position (stays put until you rotate back).
-                val open = gyroActive(mode.gate, mode.activation, s)
+                val dt = gyroFrame(mode.space, s)
+                val open = gyroActive(mode.gate, mode.gateChord, mode.gateAll, mode.activation, s)
+                if (!open) gyroSpace.resetLaser()
                 val sx = if (mode.invertX) 1f else -1f
                 val sy = if (mode.invertY) 1f else -1f
+                val hv = if (open) gyroSpace.convert(s, mode.space, mode.rollScale, mode.sampleAngle, dt) else ZERO2
                 val x: Float; val y: Float
                 if (mode.deflection) {
                     // Integrate rate while gated; reset the accumulated angle to center when released (ratchet, so
                     // gyro drift can't accumulate). ponytail: raw-count integration, no dt — sensitivity is the
                     // per-game feel knob (matches camera's frame-rate model); switch to dt if frame rate drifts.
                     if (open) {
-                        gyroDefX = (gyroDefX + sx * s.gyroZ * mode.sensitivity).coerceIn(-1f, 1f)
-                        gyroDefY = (gyroDefY + sy * s.gyroX * mode.sensitivity).coerceIn(-1f, 1f)
+                        gyroDefX = (gyroDefX + sx * hv[0] * mode.sensitivity).coerceIn(-1f, 1f)
+                        gyroDefY = (gyroDefY + sy * hv[1] * mode.sensitivity).coerceIn(-1f, 1f)
                     } else { gyroDefX = 0f; gyroDefY = 0f }
                     x = gyroDefX; y = gyroDefY
                 } else {
                     if (!open) return
-                    x = (sx * s.gyroZ * mode.sensitivity).coerceIn(-1f, 1f)
-                    y = (sy * s.gyroX * mode.sensitivity).coerceIn(-1f, 1f)
+                    x = (sx * hv[0] * mode.sensitivity).coerceIn(-1f, 1f)
+                    y = (sy * hv[1] * mode.sensitivity).coerceIn(-1f, 1f)
                 }
                 // Output shaping: power curve + output range per axis, then optional lock-at-edges magnitude clamp.
                 var ox = shapeJoy(x, mode); var oy = shapeJoy(y, mode)
@@ -1175,7 +1289,7 @@ class ProfileInterpreter(
                     gp.thumbRX = (gp.thumbRX + ox).coerceIn(-1f, 1f); gp.thumbRY = (gp.thumbRY + oy).coerceIn(-1f, 1f)
                 }
             }
-            GyroMode.None -> {}
+            GyroMode.None -> gyroSpace.idle(s)
         }
     }
 

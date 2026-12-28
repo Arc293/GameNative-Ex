@@ -112,8 +112,8 @@ data class EditBinding(
 
     fun toActivator(): Activator = when (activator) {
         EditActivator.REGULAR -> Activator.Regular
-        EditActivator.DOUBLE_PRESS -> Activator.DoublePress(if (activatorMs > 0) activatorMs.toLong() else 300)
-        EditActivator.LONG_PRESS -> Activator.LongPress(if (activatorMs > 0) activatorMs.toLong() else 500)
+        EditActivator.DOUBLE_PRESS -> Activator.DoublePress(if (activatorMs > 0) activatorMs.toLong() else 190)
+        EditActivator.LONG_PRESS -> Activator.LongPress(if (activatorMs > 0) activatorMs.toLong() else 450)
         EditActivator.TURBO -> Activator.Turbo(if (activatorMs > 0) activatorMs.toLong() else 80)
         EditActivator.RELEASE -> Activator.OnRelease
     }
@@ -319,6 +319,8 @@ data class EditAnalog(
             is PadMode.DirectionalSwipe -> null
             is PadMode.Joystick -> null
             is PadMode.MouseJoystick -> null
+            is PadMode.AsJoystick -> null
+            is PadMode.ButtonPad -> null
             is PadMode.ScrollWheel -> EditAnalog(AnalogMode.SCROLL_WHEEL, scrollStep = m.step, invertY = m.invertY)
             is PadMode.DPad -> EditAnalog(
                 AnalogMode.DPAD, deadzonePct = (m.deadzone * 100f).roundToInt(),
@@ -411,8 +413,11 @@ enum class GyroEditMode { OFF, MOUSE, JOYSTICK }
 data class EditGyro(
     val mode: GyroEditMode = GyroEditMode.MOUSE,
     val sensitivityPct: Int = 100,
-    /** GyroGate name (ALWAYS / LEFT_GRIP / RIGHT_GRIP / EITHER_GRIP / LEFT_PAD_TOUCH / RIGHT_PAD_TOUCH). */
+    /** GyroGate name (ALWAYS / LEFT_GRIP / … / CHORD). */
     val gate: String = "EITHER_GRIP",
+    /** For gate CHORD: the chord's TritonProtocol BTN_* bits and whether all of them must be held (else any). */
+    val gateChord: Int = 0,
+    val gateAll: Boolean = false,
     /** For JOYSTICK: which output stick (LEFT/RIGHT). */
     val outputStick: String = "RIGHT",
     /** For JOYSTICK: deflection style (angle→held position) vs the default camera style (rate→velocity). */
@@ -429,7 +434,15 @@ data class EditGyro(
     val outputMinPct: Int = 0,
     val outputMaxPct: Int = 100,
     val lockAtEdges: Boolean = false,
+    /** Conversion style (GyroSpace name), roll / complementary contribution (−100..100 %), Local Space axis offset (°). */
+    val space: String = "YAW",
+    val rollScalePct: Int = 100,
+    val sampleAngle: Int = 0,
+    /** MOUSE angle calibration: Dots per 360° (0 = off, use [sensitivityPct]) and Degree Sensitivity ×100. */
+    val dotsPer360: Int = 0,
+    val degreeSensPct: Int = 250,
 ) {
+    private fun spaceEnum() = runCatching { GyroSpace.valueOf(space) }.getOrDefault(GyroSpace.YAW)
     private fun gateEnum() = runCatching { GyroGate.valueOf(gate) }.getOrDefault(GyroGate.EITHER_GRIP)
     private fun activationEnum() = runCatching { GyroActivation.valueOf(activation) }.getOrDefault(GyroActivation.ENABLE)
     private fun accelEnum() = runCatching { GyroAccel.valueOf(accel) }.getOrDefault(GyroAccel.OFF)
@@ -439,6 +452,9 @@ data class EditGyro(
             sensitivity = DEFAULT_GYRO_SENS * sensitivityPct / 100f, gate = gateEnum(), activation = activationEnum(),
             speedDeadzone = speedDeadzone.toFloat(), precisionSpeed = precisionSpeed.toFloat(),
             accel = accelEnum(), hvMixer = hvMixerPct / 100f,
+            space = spaceEnum(), rollScale = rollScalePct / 100f, sampleAngle = sampleAngle.toFloat(),
+            dotsPer360 = dotsPer360.toFloat(), degreeSens = degreeSensPct / 100f,
+            gateChord = gateChord, gateAll = gateAll,
         )
         GyroEditMode.JOYSTICK -> GyroMode.Joystick(
             stick = runCatching { Stick.valueOf(outputStick) }.getOrDefault(Stick.RIGHT),
@@ -446,6 +462,8 @@ data class EditGyro(
             gate = gateEnum(), deflection = deflection, activation = activationEnum(),
             powerCurve = (powerCurvePct / 100f).coerceIn(0.1f, 4f), outputMin = outputMinPct / 100f,
             outputMax = outputMaxPct / 100f, lockAtEdges = lockAtEdges,
+            space = spaceEnum(), rollScale = rollScalePct / 100f, sampleAngle = sampleAngle.toFloat(),
+            gateChord = gateChord, gateAll = gateAll,
         )
     }
 
@@ -454,11 +472,14 @@ data class EditGyro(
         const val DEFAULT_GYRO_JOY_SENS = 1f / 6000f // camera: gyro rate → stick deflection
         const val DEFAULT_GYRO_DEFLECT_SENS = 1f / 60000f // deflection: integrated angle → held position
         fun from(m: GyroMode): EditGyro = when (m) {
-            is GyroMode.Joystick -> EditGyro(GyroEditMode.JOYSTICK, sensitivityPct = (m.sensitivity / (if (m.deflection) DEFAULT_GYRO_DEFLECT_SENS else DEFAULT_GYRO_JOY_SENS) * 100f).roundToInt(), gate = m.gate.name, outputStick = m.stick.name, deflection = m.deflection, activation = m.activation.name,
-                powerCurvePct = (m.powerCurve * 100f).roundToInt(), outputMinPct = (m.outputMin * 100f).roundToInt(), outputMaxPct = (m.outputMax * 100f).roundToInt(), lockAtEdges = m.lockAtEdges)
+            is GyroMode.Joystick -> EditGyro(GyroEditMode.JOYSTICK, sensitivityPct = (m.sensitivity / (if (m.deflection) DEFAULT_GYRO_DEFLECT_SENS else DEFAULT_GYRO_JOY_SENS) * 100f).roundToInt(), gate = m.gate.name, gateChord = m.gateChord, gateAll = m.gateAll, outputStick = m.stick.name, deflection = m.deflection, activation = m.activation.name,
+                powerCurvePct = (m.powerCurve * 100f).roundToInt(), outputMinPct = (m.outputMin * 100f).roundToInt(), outputMaxPct = (m.outputMax * 100f).roundToInt(), lockAtEdges = m.lockAtEdges,
+                space = m.space.name, rollScalePct = (m.rollScale * 100f).roundToInt(), sampleAngle = m.sampleAngle.roundToInt())
             is GyroMode.None -> EditGyro(GyroEditMode.OFF)
-            is GyroMode.Mouse -> EditGyro(GyroEditMode.MOUSE, sensitivityPct = (m.sensitivity / DEFAULT_GYRO_SENS * 100f).roundToInt(), gate = m.gate.name, activation = m.activation.name,
-                speedDeadzone = m.speedDeadzone.roundToInt(), precisionSpeed = m.precisionSpeed.roundToInt(), accel = m.accel.name, hvMixerPct = (m.hvMixer * 100f).roundToInt())
+            is GyroMode.Mouse -> EditGyro(GyroEditMode.MOUSE, sensitivityPct = (m.sensitivity / DEFAULT_GYRO_SENS * 100f).roundToInt(), gate = m.gate.name, gateChord = m.gateChord, gateAll = m.gateAll, activation = m.activation.name,
+                speedDeadzone = m.speedDeadzone.roundToInt(), precisionSpeed = m.precisionSpeed.roundToInt(), accel = m.accel.name, hvMixerPct = (m.hvMixer * 100f).roundToInt(),
+                space = m.space.name, rollScalePct = (m.rollScale * 100f).roundToInt(), sampleAngle = m.sampleAngle.roundToInt(),
+                dotsPer360 = m.dotsPer360.roundToInt(), degreeSensPct = (m.degreeSens * 100f).roundToInt())
         }
     }
 }
@@ -470,12 +491,15 @@ data class EditHaptics(
     val enabled: Boolean = true,
     val leftPadEnabled: Boolean = true,
     val rightPadEnabled: Boolean = true,
-    val detentStep: Int = 7600,
+    val detentStep: Int = 3000,
 ) {
     fun toRuntime(base: HapticSettings): HapticSettings =
-        base.copy(enabled = enabled, leftPadEnabled = leftPadEnabled, rightPadEnabled = rightPadEnabled, detentStep = detentStep)
+        base.copy(enabled = enabled, leftPadEnabled = leftPadEnabled, rightPadEnabled = rightPadEnabled,
+            // 7600 was the old saved default (configs store defaults); it and nonsense values take Steam's spacing
+            detentStep = if (detentStep <= 0 || detentStep == LEGACY_DETENT_STEP) base.detentStep else detentStep)
 
     companion object {
+        private const val LEGACY_DETENT_STEP = 7600
         fun from(h: HapticSettings) = EditHaptics(h.enabled, h.leftPadEnabled, h.rightPadEnabled, h.detentStep)
     }
 }

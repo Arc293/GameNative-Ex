@@ -133,9 +133,9 @@ sealed class Activator {
     /** Press on down, release on up (default). */
     object Regular : Activator()
     /** Pulse only if pressed twice within [windowMs]; a single press does nothing. */
-    data class DoublePress(val windowMs: Long = 300) : Activator()
+    data class DoublePress(val windowMs: Long = 190) : Activator()
     /** Press once held for [holdMs] (stays held until physical release). */
-    data class LongPress(val holdMs: Long = 500) : Activator()
+    data class LongPress(val holdMs: Long = 450) : Activator()
     /** While held, pulse every [intervalMs] (rapid fire). */
     data class Turbo(val intervalMs: Long = 80) : Activator()
     /** Fire (a quick pulse) on the **release** edge — Steam's `release` activator ("do X when you let go"). */
@@ -300,6 +300,16 @@ sealed class PadMode {
         /** CROSS_GATE dead-diagonal band width, normalized 0..1 (Steam `overlap_region`/32768; def 4000 ≈ 0.122). */
         val overlap: Float = 4000f / 32768f,
     ) : PadMode()
+    /**
+     * Button Pad (Steam pad `four_buttons`): four round virtual buttons, Y top, A bottom, X left, B right, each
+     * centred [distance] pad units from the middle with [radius] reach (Steam `button_dist` def 20000, `button_size`
+     * def 18000). Buttons whose circle holds the finger are pressed, so overlaps press two. [requiresClick] (Steam
+     * default on) = only while the pad is clicked, else while touched.
+     */
+    data class ButtonPad(
+        val up: ScOutput, val down: ScOutput, val left: ScOutput, val right: ScOutput,
+        val radius: Int = 18000, val distance: Int = 20000, val requiresClick: Boolean = true,
+    ) : PadMode()
     /** Finger slide → scroll wheel: every [step] pad-units of vertical travel emits one wheel click. */
     data class ScrollWheel(val step: Int = 6000, val invertY: Boolean = false) : PadMode()
     /**
@@ -358,6 +368,19 @@ sealed class PadMode {
      */
     data class MouseJoystick(val sensitivity: Float = 20f, val deadzone: Float = 0.10f, val invertY: Boolean = false) : PadMode()
     /**
+     * As Joystick (Steam pad `mouse_joystick`): mouse-style input sent to a gamepad STICK. Finger speed sets stick
+     * deflection, like a mouse that moves a stick; it drops to zero when the finger stops or lifts. Steam's `gamepad_fps`
+     * template uses this for the camera on games without mouse support. [stick] = Steam `output_joystick` (default
+     * right). [fullSpeed] = finger speed (pad units/s) that reaches full deflection; feel-tuned, not Steam-matched yet.
+     */
+    data class AsJoystick(
+        val stick: Stick = Stick.RIGHT,
+        val sensitivity: Float = 1f,
+        val invertY: Boolean = false,
+        val fullSpeed: Float = 131072f,
+        val jitterFloor: Int = 24,
+    ) : PadMode()
+    /**
      * Single-button pad (Steam `single_button`): touching/clicking anywhere on the pad fires [output]. No cursor,
      * no menu — the whole surface is one button. [onClick] = fire on pad CLICK (else on TOUCH).
      */
@@ -390,13 +413,22 @@ sealed class GyroMode {
      *  on-device): [speedDeadzone] = rotation speed below which there's no output (kills hand shake); [precisionSpeed]
      *  = below this speed sensitivity scales down proportionally (fine aim); [accel] scales sensitivity UP with speed
      *  (fast flicks turn further); [hvMixer] −1..+1 rebalances horizontal vs vertical (>0 reduces horizontal, <0
-     *  reduces vertical, 0 = 1:1). */
+     *  reduces vertical, 0 = 1:1). [space] = Steam's 3DOF→2D conversion style (which rotation counts as horizontal);
+     *  [rollScale] = `gyro_roll_scale` as a fraction (roll / complementary-axis contribution, Yaw + Roll and Local
+     *  Space); [sampleAngle] = `gyro_mouse_sample_angle_offset` in degrees (Local Space primary-axis tilt).
+     *  [dotsPer360] > 0 switches to Steam's natural-angle model: pixels = degrees turned × [degreeSens] ×
+     *  [dotsPer360] / 360 (Steam "Gyro Angles to Mouse Pixels" + "Gyro ° Sensitivity"), and [sensitivity] is
+     *  ignored. 0 = the legacy per-report raw [sensitivity] (configs authored before this existed).
+     *  [gateChord]/[gateAll] = the button chord when [gate] is [GyroGate.CHORD] (ignored otherwise). */
     data class Mouse(
         val sensitivity: Float, val gate: GyroGate = GyroGate.EITHER_GRIP,
         val invertX: Boolean = false, val invertY: Boolean = false,
         val activation: GyroActivation = GyroActivation.ENABLE,
         val speedDeadzone: Float = 0f, val precisionSpeed: Float = 0f,
         val accel: GyroAccel = GyroAccel.OFF, val hvMixer: Float = 0f,
+        val space: GyroSpace = GyroSpace.YAW, val rollScale: Float = 1f, val sampleAngle: Float = 0f,
+        val dotsPer360: Float = 0f, val degreeSens: Float = 2.5f,
+        val gateChord: Int = 0, val gateAll: Boolean = false,
     ) : GyroMode()
     /** Gyro -> virtual XInput stick. Two Steam styles, distinguished by [deflection]:
      *  - **camera** (`gyro_to_joystick_camera`, [deflection]=false): gyro *rate* → stick deflection (fast spin =
@@ -407,30 +439,56 @@ sealed class GyroMode {
      *  Both scaled by [sensitivity], gated by [gate], output to [stick]. [activation] = what the gate button DOES.
      *  Output shaping (Steam camera/deflection settings): [powerCurve] (0.1 aggressive … 1 linear … 4 relaxed) shapes
      *  the stick magnitude; [outputMin]/[outputMax] (0..1) rescale the output range; [lockAtEdges] clamps the combined
-     *  magnitude to [outputMax] (else axes reach it independently → diagonal overshoot).
+     *  magnitude to [outputMax] (else axes reach it independently → diagonal overshoot). [space]/[rollScale]/
+     *  [sampleAngle] = conversion style, as on [Mouse].
      *  (Lean Left/Right roll-axis binds are deferred — need a real bound export for the vdf input name + editor UI.) */
     data class Joystick(
         val stick: Stick = Stick.RIGHT, val sensitivity: Float,
         val gate: GyroGate = GyroGate.EITHER_GRIP, val invertX: Boolean = false, val invertY: Boolean = false,
         val deflection: Boolean = false, val activation: GyroActivation = GyroActivation.ENABLE,
         val powerCurve: Float = 1f, val outputMin: Float = 0f, val outputMax: Float = 1f, val lockAtEdges: Boolean = false,
+        val space: GyroSpace = GyroSpace.YAW, val rollScale: Float = 1f, val sampleAngle: Float = 0f,
+        val gateChord: Int = 0, val gateAll: Boolean = false,
     ) : GyroMode()
 }
 
 /** When a gyro mode is active. Grips are the rear paddles; the pad/stick-touch gates enable "touch-to-aim" (gyro
- *  only while the aim surface is touched — the most common gyro-mouse style). */
-enum class GyroGate {
-    ALWAYS, LEFT_GRIP, RIGHT_GRIP, EITHER_GRIP, LEFT_PAD_TOUCH, RIGHT_PAD_TOUCH, LEFT_STICK_TOUCH, RIGHT_STICK_TOUCH,
+ *  only while the aim surface is touched — the most common gyro-mouse style). Each preset is a button chord:
+ *  [mask] = [TritonProtocol] BTN_* bits, [all] = every bit must be held (else any one). [CHORD] = an arbitrary chord
+ *  carried on the gyro mode itself (`gateChord`/`gateAll`; Steam "Choose Gyro Button(s)" + "Any vs All"). */
+enum class GyroGate(val mask: Int = 0, val all: Boolean = false) {
+    ALWAYS,
+    LEFT_GRIP(TritonProtocol.BTN_LGRIP), RIGHT_GRIP(TritonProtocol.BTN_RGRIP),
+    EITHER_GRIP(TritonProtocol.BTN_LGRIP or TritonProtocol.BTN_RGRIP),
+    LEFT_PAD_TOUCH(TritonProtocol.BTN_LPAD_TOUCH), RIGHT_PAD_TOUCH(TritonProtocol.BTN_RPAD_TOUCH),
+    LEFT_STICK_TOUCH(TritonProtocol.BTN_LSTICK_TOUCH), RIGHT_STICK_TOUCH(TritonProtocol.BTN_RSTICK_TOUCH),
     /** Gyro active while ANY trackpad OR thumbstick is touched (Steam `gyro_ratchet_button_mask` covering the four
      *  touch surfaces, require-any). The common "touch anything to aim" gate. */
-    ANY_TOUCH,
+    ANY_TOUCH(TOUCH_SURFACES),
     /** Gyro active only while ALL four touch surfaces are touched at once (mask covering them, require-all). */
-    ALL_TOUCH,
-    // Single-button gates — any button can gate the gyro, not just grips (the rear paddles + bumpers are the common
-    // picks; extend as needed). ponytail: single buttons only; arbitrary multi-button CHORDS need a mask-based gate
-    // (a `gateMask`/multi-select follow-up) — this covers the common "hold/toggle on <button>" case.
-    L4, L5, R4, R5, LEFT_BUMPER, RIGHT_BUMPER, A, B, X, Y, L3, R3;
+    ALL_TOUCH(TOUCH_SURFACES, all = true),
+    L4(TritonProtocol.BTN_L4), L5(TritonProtocol.BTN_L5), R4(TritonProtocol.BTN_R4), R5(TritonProtocol.BTN_R5),
+    LEFT_BUMPER(TritonProtocol.BTN_LBUMPER), RIGHT_BUMPER(TritonProtocol.BTN_RBUMPER),
+    A(TritonProtocol.BTN_A), B(TritonProtocol.BTN_B), X(TritonProtocol.BTN_X), Y(TritonProtocol.BTN_Y),
+    L3(TritonProtocol.BTN_L3), R3(TritonProtocol.BTN_R3),
+    CHORD;
+
+    companion object {
+        /** The preset matching a chord, or [CHORD] when none does (a single button reads the same as any/all). */
+        fun of(mask: Int, all: Boolean): GyroGate {
+            val a = all && Integer.bitCount(mask) > 1
+            return entries.firstOrNull { it != CHORD && it.mask == mask && it.all == a } ?: CHORD
+        }
+    }
 }
+
+private const val TOUCH_SURFACES = TritonProtocol.BTN_LPAD_TOUCH or TritonProtocol.BTN_RPAD_TOUCH or
+    TritonProtocol.BTN_LSTICK_TOUCH or TritonProtocol.BTN_RSTICK_TOUCH
+
+/** Whether a gyro gate chord is held: [all] = every bit in [mask], else any one. An empty mask is no gate button at
+ *  all, so the gyro is simply on (Steam: "Unbound = gyro is always on"). */
+fun gyroChordHeld(buttons: Int, mask: Int, all: Boolean): Boolean =
+    mask == 0 || if (all) (buttons and mask) == mask else (buttons and mask) != 0
 
 /** What the gyro gate button(s) DO (Steam "Gyro Enable/Suppress/Toggle", vdf `gyro_button`):
  *  - [ENABLE]: gyro is active *while* the gate is held (the default; a plain hold-to-aim grip).
@@ -444,19 +502,34 @@ enum class GyroActivation { ENABLE, SUPPRESS, TOGGLE }
  *  ACCEL_REF being a raw-speed reference tuned on-device. */
 enum class GyroAccel(val gain: Float) { OFF(0f), LINEAR(1f), RELAXED(0.5f), AGGRESSIVE(2f) }
 
-/**
- * Trackpad/haptic feel parameters — profile-driven so the binding-editor UI can expose full haptics control
- * (docs/STEAM-INPUT-FEATURES.md §8). Defaults are the values tuned-by-feel from the USBPcap capture and
- * confirmed over USB on-phone 2026-06-17.
- */
+/** Trackpad/trigger haptics, profile-driven so the editor can expose them. Defaults = what Steam sends, captured
+ *  from Steam 11347972 via a fake Triton and the real controller: mouse pad tick every 3000 units of travel at
+ *  -9 dB, scroll-wheel pad tick every 20° at -1 dB, pad click pulse on press and release, trigger pulse at 40%
+ *  travel and on release below 25%, no touch tick. */
 data class HapticSettings(
     val enabled: Boolean = true,
     val leftPadEnabled: Boolean = true,
     val rightPadEnabled: Boolean = true,
+    /** Our old press-down click (`82 side 02`). Off: Steam never sends it; its pad click feel is [padClickPulse]. */
+    val synthClick: Boolean = false,
+    /** Steam's pad click feel: `81 <side> 90 01 00 00 01 00` on click press and on release (real controller under
+     *  Steam, 2026-12-21, bench/haptics/raw/padclick_real). Without it the click has no feel over BLE. */
+    val padClickPulse: Boolean = true,
     val clickGain: Int = 0xFE,    // press-down click loudness (int8 dB; less-negative = louder)
-    val tickGain: Int = 0xF7,     // slide detent loudness
-    val detentStep: Int = 7600,   // pad-units of travel between detent ticks
-    val moveNoise: Int = 220,     // per-report delta below this is jitter (ignored)
+    /** Tick on pad touch-down and lift. Off: Steam never sends one for a touch. The `82 <side> 01 00` seen at touch in
+     *  the first desktop capture was the desktop click's Soft_Press haptic, set off by that script's pressure 6000;
+     *  real light touches (~800) get none (2026-12-21 recapture + real controller). */
+    val touchTick: Boolean = false,
+    val touchGain: Int = 0x00,    // touch-down / lift tick
+    val tickGain: Int = 0xF7,     // slide detent loudness (mouse-style pads)
+    val detentStep: Int = 3000,   // pad-units of travel between detent ticks (Steam: 2999-3001 at any speed)
+    val rotaryStepDeg: Float = 20f, // scroll-wheel pads: degrees of rotation per tick
+    val rotaryGain: Int = 0xFF,
+    val rotaryMinRadius: Int = 3000, // ignore rotation this close to the pad centre (angle is noise there)
+    val moveNoise: Int = 40,      // per-report |dx|+|dy| below this is jitter (ignored)
+    val triggerPulse: Boolean = true,
+    val triggerOn: Int = 13100,   // ~40%: Steam fired at 13106 (40.0%), not at 12287 (37.5%)
+    val triggerOff: Int = 8191,   // ~25%: release when below; Steam held at 8191 (25.0%), released at 7372 (22.5%)
 )
 
 /**

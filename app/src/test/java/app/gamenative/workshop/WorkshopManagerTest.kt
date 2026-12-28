@@ -1,5 +1,6 @@
 package app.gamenative.workshop
 
+import `in`.dragonbra.javasteam.types.KeyValue
 import app.gamenative.data.GameSource
 import app.gamenative.utils.FakeDataStore
 import app.gamenative.utils.PrefManagerTestScope
@@ -31,7 +32,7 @@ class WorkshopManagerTest {
     fun setUp() {
         prefs = installFakePrefManager(FakeDataStore())
         tempDir = createTempDirectory("workshop_test").toFile()
-        workshopContentDir = File(tempDir, "content")
+        workshopContentDir = File(tempDir, "workshop/content/480")
         workshopContentDir.mkdirs()
     }
 
@@ -49,9 +50,10 @@ class WorkshopManagerTest {
         fileUrl: String = "https://example.com/file.bin",
         manifestId: Long = 0L,
         title: String = "Item $id",
+        appId: Int = 480,
     ) = WorkshopItem(
         publishedFileId = id,
-        appId = 480,
+        appId = appId,
         title = title,
         fileSizeBytes = 1024,
         manifestId = manifestId,
@@ -59,9 +61,12 @@ class WorkshopManagerTest {
         fileUrl = fileUrl,
     )
 
+    private fun markerFile(itemId: Long): File =
+        File(WorkshopManager.itemStateDir(File(workshopContentDir, itemId.toString())), "workshop_complete")
+
     private fun markComplete(itemId: Long, timestamp: Long = 1000L) {
-        val dir = File(workshopContentDir, itemId.toString()).apply { mkdirs() }
-        File(dir, ".workshop_complete").writeText(timestamp.toString())
+        File(workshopContentDir, itemId.toString()).mkdirs()
+        markerFile(itemId).apply { parentFile?.mkdirs() }.writeText(timestamp.toString())
     }
 
     private fun addContent(itemId: Long, fileName: String = "data.bin") {
@@ -291,8 +296,7 @@ class WorkshopManagerTest {
 
         WorkshopManager.updateMarkerTimestamps(items, workshopContentDir)
 
-        val marker = File(File(workshopContentDir, "111"), ".workshop_complete")
-        assertEquals("2000", marker.readText().trim())
+        assertEquals("2000", markerFile(111).readText().trim())
     }
 
     @Test
@@ -303,8 +307,7 @@ class WorkshopManagerTest {
 
         WorkshopManager.updateMarkerTimestamps(items, workshopContentDir)
 
-        val marker = File(File(workshopContentDir, "111"), ".workshop_complete")
-        assertEquals("1000", marker.readText().trim())
+        assertEquals("1000", markerFile(111).readText().trim())
     }
 
     @Test
@@ -327,19 +330,78 @@ class WorkshopManagerTest {
         WorkshopManager.updateMarkerTimestamps(items, workshopContentDir)
 
         // Should remain unchanged
-        val marker = File(File(workshopContentDir, "111"), ".workshop_complete")
-        assertEquals("1000", marker.readText().trim())
+        assertEquals("1000", markerFile(111).readText().trim())
     }
 
     @Test
     fun updateMarker_writesWhenMarkerHasNoTimestamp() {
-        val itemDir = File(workshopContentDir, "111").apply { mkdirs() }
-        File(itemDir, ".workshop_complete").writeText("")
+        markComplete(111)
+        markerFile(111).writeText("")
         val items = listOf(makeItem(111, timeUpdated = 5000L))
 
         WorkshopManager.updateMarkerTimestamps(items, workshopContentDir)
 
-        assertEquals("5000", File(itemDir, ".workshop_complete").readText().trim())
+        assertEquals("5000", markerFile(111).readText().trim())
+    }
+
+    @Test
+    fun writeAppWorkshopManifest_recordsCompletedItemsAndKeepsClientKeys() {
+        addContent(111, "character.json")
+        markComplete(111, timestamp = 1796212473L)
+        val acf = File(tempDir, "workshop/appworkshop_480.acf")
+        acf.writeText(
+            """
+            "AppWorkshop"
+            {
+                "appid"		"480"
+                "TimeLastAppRan"		"1797870761"
+                "WorkshopItemsInstalled"
+                {
+                    "999"
+                    {
+                        "size"		"1"
+                    }
+                }
+            }
+            """.trimIndent(),
+        )
+
+        WorkshopManager.writeAppWorkshopManifest(
+            appId = 480,
+            items = listOf(makeItem(111, manifestId = 2262709538937368284L)),
+            workshopContentDir = workshopContentDir,
+            now = 1797870000L,
+        )
+
+        val root = KeyValue.loadFromString(acf.readText())!!
+        assertEquals("1797870761", root["TimeLastAppRan"].value)
+        assertEquals("0", root["NeedsDownload"].value)
+        assertEquals("7", root["SizeOnDisk"].value)
+        val installed = root["WorkshopItemsInstalled"]
+        assertEquals(listOf("111"), installed.children.map { it.name })
+        assertEquals("1796212473", installed["111"]["timeupdated"].value)
+        assertEquals("2262709538937368284", installed["111"]["manifest"].value)
+        assertEquals("1797870000", root["WorkshopItemDetails"]["111"]["timetouched"].value)
+    }
+
+    @Test
+    fun migrateLegacyItemState_movesBookkeepingOutOfItemDir() {
+        addContent(111, "character.json")
+        val itemDir = File(workshopContentDir, "111")
+        File(itemDir, ".workshop_complete").writeText("1000")
+        File(itemDir, ".zip_extracted").createNewFile()
+        File(itemDir, "preview.jpg").writeText("img")
+        File(itemDir, ".DepotDownloader").mkdirs()
+
+        WorkshopManager.migrateLegacyItemState(workshopContentDir)
+
+        assertEquals(listOf("character.json"), itemDir.list()!!.toList())
+        val stateDir = WorkshopManager.itemStateDir(itemDir)
+        assertEquals(File(tempDir, "workshop/gamenative/480/111").canonicalPath, stateDir.canonicalPath)
+        assertEquals("1000", File(stateDir, "workshop_complete").readText())
+        assertTrue(File(stateDir, "zip_extracted").exists())
+        assertTrue(File(stateDir, "preview.jpg").exists())
+        assertTrue(WorkshopManager.getItemsNeedingSync(listOf(makeItem(111)), workshopContentDir).isEmpty())
     }
 
     // ── configureModSymlinks: deselected mod cleanup ────────────────────
@@ -643,7 +705,7 @@ class WorkshopManagerTest {
 
     @Test
     fun extractZipMods_skipsZipExtractionForZipPayloadGames() {
-        listOf(646570, 564310).forEachIndexed { index, appId ->
+        listOf(646570, 564310, 1794680).forEachIndexed { index, appId ->
             useSteamWorkshopContentDir(appId)
             val itemDir = File(workshopContentDir, (300 + index).toString()).apply { mkdirs() }
             val zipFile = File(itemDir, "payload.zip")
@@ -655,5 +717,91 @@ class WorkshopManagerTest {
             assertFalse(File(itemDir, "inside.txt").exists())
             assertFalse(File(itemDir, ".zip_extracted").exists())
         }
+    }
+
+    private fun markZipExtracted(itemId: Long) {
+        File(WorkshopManager.itemStateDir(File(workshopContentDir, itemId.toString())), "zip_extracted")
+            .apply { parentFile?.mkdirs() }
+            .createNewFile()
+    }
+
+    @Test
+    fun sync_vampireSurvivorsItemExtractedByOlderBuild_needsSync() {
+        useSteamWorkshopContentDir(1794680)
+        markComplete(111)
+        addContent(111, "MinaTheHollower/character.json")
+        markZipExtracted(111)
+
+        val items = listOf(makeItem(111, appId = 1794680))
+
+        assertEquals(items, WorkshopManager.getItemsNeedingSync(items, workshopContentDir))
+        assertTrue(File(workshopContentDir, "111/MinaTheHollower/character.json").exists())
+    }
+
+    @Test
+    fun sync_vampireSurvivorsItemWithZip_isUpToDate() {
+        useSteamWorkshopContentDir(1794680)
+        markComplete(111)
+        writeZipPayload(File(workshopContentDir, "111/MinaTheHollower.zip"))
+
+        val items = listOf(makeItem(111, appId = 1794680))
+
+        assertTrue(WorkshopManager.getItemsNeedingSync(items, workshopContentDir).isEmpty())
+    }
+
+    @Test
+    fun sync_vampireSurvivorsZipNextToExtractedFiles_needsSync() {
+        useSteamWorkshopContentDir(1794680)
+        markComplete(111)
+        addContent(111, "character.json")
+        writeZipPayload(File(workshopContentDir, "111/JillStingray.zip"))
+        markZipExtracted(111)
+
+        val items = listOf(makeItem(111, appId = 1794680))
+
+        assertEquals(items, WorkshopManager.getItemsNeedingSync(items, workshopContentDir))
+    }
+
+    @Test
+    fun sync_vampireSurvivorsZipOnlyWithOldMarker_isUpToDate() {
+        useSteamWorkshopContentDir(1794680)
+        markComplete(111)
+        writeZipPayload(File(workshopContentDir, "111/MinaTheHollower.zip"))
+        markZipExtracted(111)
+
+        val items = listOf(makeItem(111, appId = 1794680))
+
+        assertTrue(WorkshopManager.getItemsNeedingSync(items, workshopContentDir).isEmpty())
+    }
+
+    @Test
+    fun clearItemBeforeDownload_removesVampireSurvivorsFilesAndState() {
+        useSteamWorkshopContentDir(1794680)
+        markComplete(111)
+        addContent(111, "MinaTheHollower/character.json")
+        markZipExtracted(111)
+        markComplete(222)
+        writeZipPayload(File(workshopContentDir, "222/OldName.zip"))
+
+        WorkshopManager.clearItemBeforeDownload(makeItem(111, appId = 1794680), workshopContentDir)
+        WorkshopManager.clearItemBeforeDownload(makeItem(222, appId = 1794680), workshopContentDir)
+
+        listOf("111", "222").forEach { id ->
+            val itemDir = File(workshopContentDir, id)
+            assertFalse(itemDir.exists())
+            assertFalse(WorkshopManager.itemStateDir(itemDir).exists())
+        }
+    }
+
+    @Test
+    fun clearItemBeforeDownload_leavesOtherGamesAlone() {
+        markComplete(111)
+        addContent(111, "mod/data.bin")
+        markZipExtracted(111)
+
+        WorkshopManager.clearItemBeforeDownload(makeItem(111), workshopContentDir)
+
+        assertTrue(File(workshopContentDir, "111/mod/data.bin").exists())
+        assertTrue(markerFile(111).exists())
     }
 }

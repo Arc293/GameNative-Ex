@@ -1215,8 +1215,8 @@
     <string name="membership_plans_from">Planes desde $5/mes</string>
     <string name="membership_plans_from_priced">Planes desde %1$s/mes</string>
     <plurals name="membership_ai_fixes">
-        <item quantity="one">Respuestas, seguimiento y %1$d solución personalizada al mes</item>
-        <item quantity="other">Respuestas, seguimiento y %1$d soluciones personalizadas al mes</item>
+        <item quantity="one">Respuestas, seguimiento, %1$d solución personalizada al mes</item>
+        <item quantity="other">Respuestas, seguimiento, %1$d soluciones personalizadas al mes</item>
     </plurals>
     <string name="membership_ai_trial_used">Análisis gratis usado</string>
     <string name="membership_sheet_title">Tu membresía</string>
@@ -1799,7 +1799,6 @@
     <string name="game_options_help_info">Ayuda e información</string>
 
     <!-- System Menu -->
-    <string name="press_b_to_close">Pulsa B para cerrar</string>
     <string name="menu">Menú</string>
 
     <!-- Gamepad Actions -->
@@ -3573,6 +3572,8 @@
     <string name="html5_optin_install_path_unresolvable">La activación de HTML5 no pudo resolver la ruta de instalación.</string>
     <string name="html5_engine_changed">Motor de %1$s actualizado: %2$s → %3$s. Configuración del contenedor actualizada.</string>
     <string name="html5_switch_hint">Usar HTML5 para mejorar el rendimiento (beta)</string>
+    <string name="component_update_title">Componentes más nuevos · Actualizar</string>
+    <string name="component_update_done">Componentes actualizados.</string>
     <string name="html5_runtime_graphics_alloc_failure">No se pueden asignar recursos gráficos a este título en modo HTML5. Intenta cambiar a Wine en los ajustes del contenedor.</string>
     <string name="library_runtime_label">Runtime</string>
     <string name="library_runtime_value_webview">WebView</string>

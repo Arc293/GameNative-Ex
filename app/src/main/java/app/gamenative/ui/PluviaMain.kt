@@ -73,6 +73,7 @@ import app.gamenative.gamefixes.GameFixesRegistry
 import app.gamenative.neuralscale.NeuralScalePayload
 import app.gamenative.optimize.OptimizeController
 import app.gamenative.service.ActiveGameRegistry
+import app.gamenative.service.SteamAccountIdUnavailableException
 import app.gamenative.service.SteamService
 import app.gamenative.service.download.SteamDownloadMode
 import app.gamenative.service.ea.EaCloudPreference
@@ -131,6 +132,7 @@ import app.gamenative.ui.model.MainViewModel
 import app.gamenative.ui.screen.DebugPaywallScreen
 import app.gamenative.ui.screen.HomeScreen
 import app.gamenative.ui.screen.PluviaScreen
+import app.gamenative.ui.screen.library.components.MembershipSheet
 import app.gamenative.ui.screen.login.UserLoginScreen
 import app.gamenative.ui.screen.settings.SettingsScreen
 import app.gamenative.ui.screen.support.SnackbarActionContent
@@ -500,6 +502,24 @@ fun PluviaMain(
             Membership.plansRequested.value = false
             membershipPlansVisible = true
         }
+    }
+    // The plan sheet opens once when a plan starts on the signed-in account, so a new member sees how to use it.
+    // The membership analytics also notice a plan start, but only with analytics on, and they count the first
+    // sighting of an account that already has a plan, which is not a start.
+    var planStartPending by rememberSaveable { mutableStateOf(false) }
+    var loadedTier by rememberSaveable { mutableStateOf<String?>(null) }
+    val accountTier = AccountApi.account.value?.tier.takeIf { PrefManager.gameNativeSignedIn.value }
+    val accountSignedIn = PrefManager.gameNativeSignedIn.value
+    LaunchedEffect(accountTier, accountSignedIn) {
+        // Another account's plan is not a plan that started.
+        if (!accountSignedIn) {
+            loadedTier = null
+            planStartPending = false
+            return@LaunchedEffect
+        }
+        val before = loadedTier
+        if (accountTier != null) loadedTier = accountTier
+        if (before != null && !Membership.isPaidTier(before) && Membership.isPaidTier(accountTier)) planStartPending = true
     }
     var debugAccountPrompt by rememberSaveable { mutableStateOf<String?>(null) }
     var aiDebugOfferAppId by rememberSaveable { mutableStateOf("") }
@@ -1691,11 +1711,18 @@ fun PluviaMain(
                     containerConfigForDialog = null
                     return@LaunchedEffect
                 }
-                containerConfigForDialog = withContext(Dispatchers.IO) {
-                    val container = ContainerUtils.getOrCreateContainer(context, appId)
-                    GameFileDetection.ensure(context, container)
-                    NeuralScalePayload.ensureForContainer(context, container)
-                    ContainerUtils.toContainerData(container)
+                containerConfigForDialog = try {
+                    withContext(Dispatchers.IO) {
+                        val container = ContainerUtils.getOrCreateContainer(context, appId)
+                        GameFileDetection.ensure(context, container)
+                        NeuralScalePayload.ensureForContainer(context, container)
+                        ContainerUtils.toContainerData(container)
+                    }
+                } catch (e: ContainerUtils.ContainerCreationException) {
+                    Timber.e(e, "Could not create the container for $appId")
+                    SnackbarManager.show(context.getString(R.string.container_create_failed_title))
+                    openContainerConfigForAppId = null
+                    return@LaunchedEffect
                 }
             }
             openContainerConfigForAppId?.let { appId ->
@@ -2097,6 +2124,12 @@ fun PluviaMain(
                 debugAccountPrompt = null
                 submitDebugReport()
             }
+
+            // A plan that starts during a game waits for the game to end.
+            MembershipSheet(
+                visible = planStartPending && state.currentScreen != PluviaScreen.XServer,
+                onDismiss = { planStartPending = false },
+            )
 
             SupportUpgradeDialog(
                 visible = membershipPlansVisible,
@@ -2745,10 +2778,27 @@ fun preLaunchApp(
                 // activate BEFORE cloud sync so the global `xuser` symlink points at THIS container; otherwise
                 // SteamAutoCloud walks the last-launched game's prefix and every download fails.
                 val html5ContainerManager = ContainerManager(context)
-                val html5Container = ContainerUtils.getOrCreateContainer(context, appId)
+                val html5Container = try {
+                    ContainerUtils.getOrCreateContainer(context, appId)
+                } catch (e: ContainerUtils.ContainerCreationException) {
+                    Timber.tag("preLaunchApp").e(e, "Could not create the container for $appId")
+                    setLoadingDialogVisible(false)
+                    setMessageDialogState(
+                        MessageDialogState(
+                            visible = true,
+                            type = DialogType.SYNC_FAIL,
+                            title = context.getString(R.string.container_create_failed_title),
+                            message = context.getString(R.string.container_create_failed_message, e.message ?: e.toString()),
+                            dismissBtnText = context.getString(R.string.ok),
+                        ),
+                    )
+                    return@launch
+                }
                 html5ContainerManager.activateContainer(html5Container)
                 val html5PrefixToPath: (String) -> String = { prefix ->
-                    PathType.from(prefix).toAbsPath(html5Container, html5GameId, SteamService.userSteamId!!.accountID)
+                    val accountId = SteamService.userSteamId?.accountID
+                        ?: throw SteamAccountIdUnavailableException(html5GameId)
+                    PathType.from(prefix).toAbsPath(html5Container, html5GameId, accountId)
                 }
                 app.gamenative.html5.host.runHtml5SteamCloudSync(
                     context = context,
@@ -3383,7 +3433,8 @@ fun preLaunchApp(
 
         // For Steam games, sync save files and check no pending remote operations are running
         val prefixToPath: (String) -> String = { prefix ->
-            PathType.from(prefix).toAbsPath(container, gameId, SteamService.userSteamId!!.accountID)
+            val accountId = SteamService.userSteamId?.accountID ?: throw SteamAccountIdUnavailableException(gameId)
+            PathType.from(prefix).toAbsPath(container, gameId, accountId)
         }
 
         // Workshop mod sync: check for updates and download if needed

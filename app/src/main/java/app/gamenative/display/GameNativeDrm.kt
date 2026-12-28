@@ -8,11 +8,18 @@ import android.view.Surface
 import app.gamenative.PluviaApp
 import app.gamenative.events.AndroidEvent
 import com.winlator.widget.FrameRating
+import timber.log.Timber
 
 /** JNI binding for `libgamenative_drm.so` (Gamescope display-server mode); failures are logged under `GN_DRM`. */
 object GameNativeDrm {
-    init {
+    /** False when `libgamenative_drm.so` cannot load on this device; every native below then throws. */
+    @JvmStatic
+    val isLoaded: Boolean = try {
         System.loadLibrary("gamenative_drm")
+        true
+    } catch (e: UnsatisfiedLinkError) {
+        Timber.w(e, "libgamenative_drm.so could not be loaded; gamescope is unavailable")
+        false
     }
 
     /** [nativeRetargetSurface] return when no daemon session is running. */
@@ -199,9 +206,9 @@ object GameNativeDrm {
 
     // -- input injector (no-ops until the injector connects to gamescope) ---
 
-    /** Absolute pointer position in output coordinates. */
+    /** Absolute pointer position: (x, y) on a width x height extent that covers the output. */
     @JvmStatic
-    external fun nativePointerAbsolute(x: Int, y: Int)
+    external fun nativePointerAbsolute(x: Int, y: Int, width: Int, height: Int)
 
     @JvmStatic
     external fun nativePointerMotion(dx: Int, dy: Int)
@@ -217,4 +224,8 @@ object GameNativeDrm {
     /** evdev key code. */
     @JvmStatic
     external fun nativeKey(keyCode: Int, pressed: Boolean)
+
+    /** Committed text (UTF-8) typed through gamescope's input method, for characters no keycode can carry. */
+    @JvmStatic
+    external fun nativeText(text: String)
 }
