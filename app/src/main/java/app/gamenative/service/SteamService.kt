@@ -577,14 +577,14 @@ class SteamService : Service(), IChallengeUrlChanged {
             return prior ?: created
         }
 
-        private fun tryAcquireSync(appId: Int): Boolean {
+        internal fun tryAcquireSync(appId: Int): Boolean {
             val flag = getSyncFlag(appId)
             val acquired = flag.compareAndSet(false, true)
             if (acquired) instance?.notifierOrNull?.showSyncing(NotificationHelper.NOTIFICATION_ID_STEAM)
             return acquired
         }
 
-        private fun releaseSync(appId: Int) {
+        internal fun releaseSync(appId: Int) {
             val flag = syncInProgressApps[appId]
             flag?.set(false)
             if (flag != null && !flag.get()) {
@@ -3950,6 +3950,20 @@ class SteamService : Service(), IChallengeUrlChanged {
             }
         }
 
+        // The caller restarts the app immediately after this completes. Finish
+        // clearing account-specific caches before auto-login can run again.
+        suspend fun switchAccount(target: String?): Boolean {
+            if (hasActiveOperations() || isImporting || keepAlive || ActiveGameRegistry.get() != null ||
+                PluviaApp.xEnvironment != null || isLoginInProgress || isLoggingOut
+            ) return false
+            val service = checkNotNull(instance)
+            if (service.pendingSyncAppIds.isNotEmpty()) return false
+            cancelLongLivedSteamJobs()
+            service.clearAccountDatabase(clearCloudSyncState = true)
+            PrefManager.switchSteamAccount(target)
+            return true
+        }
+
         fun logOut() {
             CoroutineScope(Dispatchers.Default).launch {
                 // isConnected = false
@@ -3992,17 +4006,7 @@ class SteamService : Service(), IChallengeUrlChanged {
         fun clearDatabase(clearCloudSyncState: Boolean = false) {
             with(instance!!) {
                 scope.launch {
-                    db.withTransaction {
-                        appDao.deleteAll()
-                        if (clearCloudSyncState) {
-                            changeNumbersDao.deleteAll()
-                            fileChangeListsDao.deleteAll()
-                        }
-                        licenseDao.deleteAll()
-                        encryptedAppTicketDao.deleteAll()
-                        downloadingAppInfoDao.deleteAll()
-                        steamUnlockedBranchDao.deleteAll()
-                    }
+                    clearAccountDatabase(clearCloudSyncState)
                 }
             }
         }
@@ -4810,6 +4814,23 @@ class SteamService : Service(), IChallengeUrlChanged {
                     Timber.e(e, "There was an issue when disconnecting:")
                 }
             }
+        }
+    }
+
+    private suspend fun clearAccountDatabase(clearCloudSyncState: Boolean) {
+        db.withTransaction {
+            if (clearCloudSyncState) {
+                appDao.deleteUninstalledApps()
+                changeNumbersDao.deleteAll()
+                fileChangeListsDao.deleteAll()
+            } else {
+                appDao.deleteAll()
+            }
+            licenseDao.deleteAll()
+            cachedLicenseDao.deleteAll()
+            encryptedAppTicketDao.deleteAll()
+            downloadingAppInfoDao.deleteAll()
+            steamUnlockedBranchDao.deleteAll()
         }
     }
 

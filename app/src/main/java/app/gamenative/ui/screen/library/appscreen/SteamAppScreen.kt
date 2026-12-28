@@ -9,6 +9,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -58,6 +59,7 @@ import app.gamenative.events.AndroidEvent
 import app.gamenative.events.SteamEvent
 import app.gamenative.launch.BaseAppResolver
 import app.gamenative.service.ActiveGameRegistry
+import app.gamenative.service.cloud.exportSteamCloud
 import app.gamenative.service.DownloadService
 import app.gamenative.service.SteamService
 import app.gamenative.service.SteamService.Companion.getAppDirPath
@@ -96,6 +98,7 @@ import com.winlator.xenvironment.ImageFsInstaller
 import java.nio.file.Paths
 import kotlin.io.path.pathString
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
@@ -941,9 +944,39 @@ class SteamAppScreen : BaseAppScreen() {
         val observedDownloading by remember(gameId, downloadingDao) {
             downloadingDao?.observeIsDownloading(gameId) ?: flowOf(false)
         }.collectAsState(initial = null)
+        val scope = rememberCoroutineScope()
+        var exporting by remember(gameId) { mutableStateOf(false) }
+        // MainActivity stops an idle Steam connection when the document picker opens.
+        fun finishExport() {
+            if (exporting) SteamService.releaseSync(gameId)
+            exporting = false
+        }
+        DisposableEffect(gameId) {
+            onDispose { finishExport() }
+        }
+        val saveCloud = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
+            if (uri == null) {
+                finishExport()
+            } else {
+                scope.launch {
+                    val message = try {
+                        val count = exportSteamCloud(context.contentResolver, uri, gameId)
+                        if (count == 0) context.getString(R.string.steam_cloud_empty)
+                        else context.getString(R.string.steam_cloud_saved, count)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        context.getString(R.string.steam_cloud_error)
+                    } finally {
+                        finishExport()
+                    }
+                    Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+
         val appName = loadedAppName ?: return emptyList()
         val isDownloadInProgress = observedDownloading ?: return emptyList()
-        val scope = rememberCoroutineScope()
         val familyGroupId by SteamService.familyGroupIdFlow.collectAsState()
         val familyPreferredCopyDataVersion by SteamService.familyPreferredCopyDataVersion.collectAsState()
         var showPreferredCopyMenuOption by remember(gameId) { mutableStateOf(false) }
@@ -954,6 +987,25 @@ class SteamAppScreen : BaseAppScreen() {
         }
 
         val options = mutableListOf<AppMenuOption>(
+            AppMenuOption(
+                AppOptionMenuType.ForceDownloadRemote,
+                onClick = {
+                    when {
+                        !SteamService.isLoggedIn -> Toast.makeText(context, R.string.steam_cloud_login, Toast.LENGTH_LONG).show()
+                        !SteamService.tryAcquireSync(gameId) ->
+                            Toast.makeText(context, R.string.steam_cloud_busy, Toast.LENGTH_SHORT).show()
+                        else -> {
+                            exporting = true
+                            try {
+                                saveCloud.launch("SteamCloud-$gameId-${PrefManager.steamUserAccountId}.zip")
+                            } catch (failure: android.content.ActivityNotFoundException) {
+                                finishExport()
+                                Toast.makeText(context, R.string.steam_cloud_error, Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    }
+                },
+            ),
             AppMenuOption(
                 AppOptionMenuType.BrowseOnlineSaves,
                 onClick = {

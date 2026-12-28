@@ -113,22 +113,75 @@ object PrefManager {
     fun clearSteamSessionPreferences() {
         scope.launch {
             editPrefs { pref ->
-                pref.remove(USER_NAME)
-                pref.remove(ACCESS_TOKEN_ENC)
-                pref.remove(REFRESH_TOKEN_ENC)
-                pref.remove(CLIENT_ID)
-                pref.remove(PERSONA_STATE)
-                pref.remove(STEAM_USER_ACCOUNT_ID)
-                pref.remove(STEAM_USER_STEAM_ID_64)
-                pref.remove(STEAM_USER_AVATAR_HASH)
-                pref.remove(STEAM_USER_NAME)
-                pref.remove(STEAM_IP_COUNTRY_CODE)
-                pref.remove(LAST_PICS_CHANGE_NUMBER)
-                pref.remove(STEAM_GAMES_COUNT)
-                pref.remove(PREFERRED_FAMILY_LENDERS_JSON)
+                pref[USER_NAME]?.let { forgetAccount(pref, it) }
+                clearActiveSession(pref)
             }
         }
     }
+
+    private fun clearActiveSession(pref: MutablePreferences) {
+        pref.remove(USER_NAME)
+        pref.remove(ACCESS_TOKEN_ENC)
+        pref.remove(REFRESH_TOKEN_ENC)
+        pref.remove(CLIENT_ID)
+        pref.remove(PERSONA_STATE)
+        pref.remove(STEAM_USER_ACCOUNT_ID)
+        pref.remove(STEAM_USER_STEAM_ID_64)
+        pref.remove(STEAM_USER_AVATAR_HASH)
+        pref.remove(STEAM_USER_NAME)
+        pref.remove(STEAM_IP_COUNTRY_CODE)
+        pref.remove(LAST_PICS_CHANGE_NUMBER)
+        pref.remove(STEAM_GAMES_COUNT)
+        pref.remove(PREFERRED_FAMILY_LENDERS_JSON)
+    }
+
+    // Only inactive sessions live here. Move the existing Keystore ciphertext
+    // without decrypting tokens or saving a password.
+    private const val ACCOUNT_PREFIX = "steam_saved_refresh_"
+    private fun savedToken(name: String) = byteArrayPreferencesKey(ACCOUNT_PREFIX + name.lowercase())
+    private fun savedClient(name: String) = longPreferencesKey("steam_saved_client_" + name.lowercase())
+    private fun savedAccess(name: String) = byteArrayPreferencesKey("steam_saved_access_" + name.lowercase())
+    private val ADD_STEAM_ACCOUNT = booleanPreferencesKey("add_steam_account")
+    val addingSteamAccount: Boolean get() = getPref(ADD_STEAM_ACCOUNT, false)
+
+    suspend fun savedSteamAccounts(): List<String> = dataStore.data.first().asMap().keys
+        .map { it.name }.filter { it.startsWith(ACCOUNT_PREFIX) }
+        .map { it.removePrefix(ACCOUNT_PREFIX) }.sorted()
+
+    private fun forgetAccount(pref: MutablePreferences, name: String) {
+        pref.remove(savedToken(name))
+        pref.remove(savedAccess(name))
+        pref.remove(savedClient(name))
+    }
+
+    suspend fun forgetSteamAccount(name: String) {
+        dataStore.edit { forgetAccount(it, name) }
+    }
+
+    suspend fun switchSteamAccount(target: String?) {
+        dataStore.edit { pref ->
+            val current = pref[USER_NAME]
+            if (!current.isNullOrBlank()) {
+                forgetAccount(pref, current)
+                pref[REFRESH_TOKEN_ENC]?.takeIf { it.isNotEmpty() }?.let { token ->
+                    pref[savedToken(current)] = token
+                    pref[ACCESS_TOKEN_ENC]?.let { pref[savedAccess(current)] = it }
+                    pref[CLIENT_ID]?.let { pref[savedClient(current)] = it }
+                }
+            }
+            clearActiveSession(pref)
+            pref[ADD_STEAM_ACCOUNT] = target == null
+            if (target != null) {
+                pref[USER_NAME] = target
+                pref[REFRESH_TOKEN_ENC] = checkNotNull(pref[savedToken(target)])
+                pref[savedAccess(target)]?.let { pref[ACCESS_TOKEN_ENC] = it }
+                pref[savedClient(target)]?.let { pref[CLIENT_ID] = it }
+                forgetAccount(pref, target)
+            }
+        }
+    }
+
+    fun finishAddingSteamAccount() = removePref(ADD_STEAM_ACCOUNT)
 
     fun getBoolean(key: String, defaultValue: Boolean): Boolean =
         getPref(booleanPreferencesKey(key), defaultValue)

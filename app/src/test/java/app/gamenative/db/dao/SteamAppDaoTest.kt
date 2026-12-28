@@ -71,6 +71,19 @@ class SteamAppDaoTest {
         SteamApp(id = id, packageId = packageId, type = type, name = "App $id")
 
     @Test
+    fun `switch preserves installed metadata without granting ownership`() = runBlocking {
+        appDao.insert(makeApp(id = 1, packageId = 100))
+        appDao.insert(makeApp(id = 2, packageId = 200))
+        db.appInfoDao().insert(app.gamenative.data.AppInfo(id = 1, isDownloaded = true, customInstallPath = "/games/1"))
+        appDao.deleteUninstalledApps()
+
+        assertEquals(listOf(1), appDao.observeInstalledGames().first().map { it.id })
+        assertEquals("/games/1", db.appInfoDao().get(1)?.customInstallPath)
+        assertEquals(null, appDao.findApp(2))
+        assertTrue(appDao.getAllOwnedApps().first().isEmpty())
+    }
+
+    @Test
     fun `valid license - app appears in library`() = runBlocking {
         licenseDao.insertAll(listOf(makeLicense(packageId = 100, appIds = listOf(1))))
         appDao.insert(makeApp(id = 1, packageId = 100))

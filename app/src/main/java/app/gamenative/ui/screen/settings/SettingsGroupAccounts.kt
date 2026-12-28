@@ -1,5 +1,14 @@
 package app.gamenative.ui.screen.settings
 
+import android.widget.Toast
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.LaunchedEffect
+import app.gamenative.service.SteamService
+import com.winlator.core.AppUtils
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import androidx.compose.material.icons.automirrored.filled.Login
 import androidx.compose.runtime.collectAsState
 import app.gamenative.service.store.StoreAdapters
@@ -34,6 +43,7 @@ fun SettingsGroupAccounts() {
         val storeGames by StoreGames.all.collectAsState()
         val helperFailures by StoreGames.helperFailures.collectAsState()
         var accountsChanged by remember { mutableStateOf(0) }
+        SteamAccounts()
         for (store in StoreAdapters.all) {
             val account = remember(storeGames, accountsChanged) { store.accountName(context) }
             val signedIn = account != null
@@ -91,4 +101,79 @@ fun SettingsGroupAccounts() {
             },
         )
     }
+}
+
+@Composable
+private fun SteamAccounts() {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val current = remember { PrefManager.username }
+    var saved by remember { mutableStateOf(emptyList<String>()) }
+    var selected by rememberSaveable { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    LaunchedEffect(current) {
+        saved = PrefManager.savedSteamAccounts().filterNot { it.equals(current, ignoreCase = true) }
+    }
+
+    for (name in listOf("") + saved) {
+        SettingsMenuLink(
+            colors = settingsTileColors(),
+            enabled = !busy,
+            title = {
+                Text(if (name.isEmpty()) stringResource(R.string.steam_account_add)
+                    else stringResource(R.string.steam_account_switch, name))
+            },
+            subtitle = {
+                if (name.isEmpty() && current.isNotBlank()) Text(stringResource(R.string.steam_account_current, current))
+            },
+            icon = { Icon(Icons.AutoMirrored.Filled.Login, contentDescription = null) },
+            onClick = { selected = name },
+        )
+    }
+
+    val name = selected ?: return
+    fun change(forget: Boolean) {
+        selected = null
+        busy = true
+        scope.launch {
+            try {
+                if (forget) {
+                    PrefManager.forgetSteamAccount(name)
+                    saved = saved - name
+                } else {
+                    // Once confirmed, finish the handoff even if Settings leaves composition.
+                    withContext(NonCancellable) {
+                        if (SteamService.switchAccount(name.ifEmpty { null })) {
+                            AppUtils.restartApplication(context)
+                        } else {
+                            Toast.makeText(context, R.string.steam_account_busy, Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                Toast.makeText(context, R.string.steam_account_error, Toast.LENGTH_LONG).show()
+            } finally {
+                busy = false
+            }
+        }
+    }
+    AlertDialog(
+        onDismissRequest = { selected = null },
+        title = {
+            Text(if (name.isEmpty()) stringResource(R.string.steam_account_add)
+                else stringResource(R.string.steam_account_switch, name))
+        },
+        text = { Text(stringResource(R.string.steam_account_restart)) },
+        confirmButton = {
+            TextButton(onClick = { change(false) }) { Text(stringResource(android.R.string.ok)) }
+        },
+        dismissButton = {
+            if (name.isNotEmpty()) {
+                TextButton(onClick = { change(true) }) { Text(stringResource(R.string.steam_account_forget)) }
+            }
+            TextButton(onClick = { selected = null }) { Text(stringResource(android.R.string.cancel)) }
+        },
+    )
 }

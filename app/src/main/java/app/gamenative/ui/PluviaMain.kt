@@ -2226,6 +2226,7 @@ fun PluviaMain(
             val startDestination = rememberSaveable {
                 when {
                     SteamService.isLoggedIn -> PluviaScreen.Home.route + "?offline=false"
+                    PrefManager.addingSteamAccount -> PluviaScreen.LoginUser.route
                     // skip login screen if any service has stored credentials
                     SteamUtils.hasStoredCredentials() ||
                         GOGService.hasStoredCredentials(context) ||
@@ -2243,6 +2244,7 @@ fun PluviaMain(
             ) {
                 /** Login **/
                 composable(route = PluviaScreen.LoginUser.route) {
+                    LaunchedEffect(Unit) { PrefManager.finishAddingSteamAccount() }
                     UserLoginScreen(
                         connectionState = state.connectionState,
                         onRetryConnection = viewModel::retryConnection,

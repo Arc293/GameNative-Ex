@@ -929,7 +929,7 @@ class LibraryViewModel @Inject constructor(
             val steamOwnerTypeFiltered: List<SteamApp> = appList
                 .asSequence()
                 .filter { item ->
-                    if (item.id in exLibrary.hubcapRegisteredAppIds) return@filter true
+                    if (item.id in exLibrary.installedAppIds || item.id in exLibrary.hubcapRegisteredAppIds) return@filter true
                     SteamService.familyMembers.ifEmpty {
                         // Handle the case where userSteamId might be null
                         SteamService.userSteamId?.let { steamId ->
@@ -952,7 +952,7 @@ class LibraryViewModel @Inject constructor(
                     inTypeBucket || inVrBucket
                 }
                 .filter { item ->
-                    if (item.id in exLibrary.hubcapRegisteredAppIds || currentState.appInfoSortType.contains(AppFilter.SHARED)) {
+                    if (item.id in exLibrary.installedAppIds || item.id in exLibrary.hubcapRegisteredAppIds || currentState.appInfoSortType.contains(AppFilter.SHARED)) {
                         true
                     } else {
                         item.ownerAccountId.contains(PrefManager.steamUserAccountId) || PrefManager.steamUserAccountId == 0
