@@ -78,7 +78,7 @@ object UbisoftStore {
     }
 
     /** Installs [game] into [installDir], or updates the build already there. Canceling the job pauses it. */
-    suspend fun install(context: Context, game: UbisoftStoreGame, installDir: File, downloadInfo: DownloadInfo): Result<UbisoftInstallRecord> =
+    suspend fun install(context: Context, game: UbisoftStoreGame, installDir: File, downloadInfo: DownloadInfo, filesOnly: Boolean = false): Result<UbisoftInstallRecord> =
         withHelper(context) {
             runCatching {
                 session(context).use { s ->
@@ -87,8 +87,8 @@ object UbisoftStore {
                     val language = UbisoftInstaller.readRecord(installDir)?.language
                         ?: UbisoftManifest.parse(bytes).pickLanguage(Locale.getDefault())
                     val record = UbisoftInstaller(s, http, installDir)
-                        .install(game, bytes, language, UbisoftLibrary.ownedIds(s.ownedGames()), DownloadInfoProgress(context, downloadInfo))
-                    manifestDir(context).listFiles().orEmpty()
+                        .install(game, bytes, language, UbisoftLibrary.ownedIds(s.ownedGames()), DownloadInfoProgress(context, downloadInfo), filesOnly = filesOnly)
+                    if (!filesOnly) manifestDir(context).listFiles().orEmpty()
                         .filter { it.name.startsWith("${game.productId}-") && it.name != manifestName(game) }
                         .forEach { it.delete() }
                     record

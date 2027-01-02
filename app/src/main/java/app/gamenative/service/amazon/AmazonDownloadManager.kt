@@ -53,17 +53,18 @@ class AmazonDownloadManager @Inject constructor(
         game: AmazonGame,
         installPath: String,
         downloadInfo: DownloadInfo,
+        filesOnly: Boolean = false,
     ): Result<Unit> = withContext(Dispatchers.IO) {
         val productId = game.productId
         try {
             Timber.tag(TAG).i("Starting download for ${game.title} → $installPath")
 
             File(installPath).mkdirs()
-            MarkerUtils.addMarker(installPath, Marker.DOWNLOAD_IN_PROGRESS_MARKER)
+            if (!filesOnly) MarkerUtils.addMarker(installPath, Marker.DOWNLOAD_IN_PROGRESS_MARKER)
 
             // Helper to cleanup marker on early failure
             fun cleanupOnFailure() {
-                MarkerUtils.removeMarker(installPath, Marker.DOWNLOAD_IN_PROGRESS_MARKER)
+                if (!filesOnly) MarkerUtils.removeMarker(installPath, Marker.DOWNLOAD_IN_PROGRESS_MARKER)
             }
 
             // ── 1. Credentials ───────────────────────────────────────────────
@@ -208,7 +209,7 @@ class AmazonDownloadManager @Inject constructor(
                     throw CancellationException("Download cancelled")
                 }
                 if (!result.success) {
-                    MarkerUtils.removeMarker(installPath, Marker.DOWNLOAD_IN_PROGRESS_MARKER)
+                    if (!filesOnly) MarkerUtils.removeMarker(installPath, Marker.DOWNLOAD_IN_PROGRESS_MARKER)
                     return@withContext Result.failure(
                         Exception(result.error.ifEmpty { "File download failed" })
                     )
@@ -236,7 +237,7 @@ class AmazonDownloadManager @Inject constructor(
 
                     val failure = results.firstOrNull { it.isFailure }
                     if (failure != null) {
-                        MarkerUtils.removeMarker(installPath, Marker.DOWNLOAD_IN_PROGRESS_MARKER)
+                        if (!filesOnly) MarkerUtils.removeMarker(installPath, Marker.DOWNLOAD_IN_PROGRESS_MARKER)
                         return@withContext Result.failure(
                             failure.exceptionOrNull() ?: Exception("File download failed")
                         )
@@ -247,6 +248,11 @@ class AmazonDownloadManager @Inject constructor(
                     downloadInfo.emitProgressChange()
                     downloadInfo.persistProgressSnapshot()
                 }
+            }
+
+            if (filesOnly) {
+                check(downloadInfo.isActive()) { "Download cancelled" }
+                return@withContext Result.success(Unit)
             }
 
             // ── 6. Cache manifest ────────────────────────────────────────
@@ -272,7 +278,7 @@ class AmazonDownloadManager @Inject constructor(
             Timber.tag(TAG).i("Persisting install: productId=$productId, version=${spec.versionId}")
             amazonManager.markInstalled(productId, installPath, manifest.totalInstallSize, spec.versionId)
 
-            MarkerUtils.removeMarker(installPath, Marker.DOWNLOAD_IN_PROGRESS_MARKER)
+            if (!filesOnly) MarkerUtils.removeMarker(installPath, Marker.DOWNLOAD_IN_PROGRESS_MARKER)
             MarkerUtils.addMarker(installPath, Marker.DOWNLOAD_COMPLETE_MARKER)
 
             downloadInfo.updateStatusMessage("Complete")
@@ -288,13 +294,13 @@ class AmazonDownloadManager @Inject constructor(
 
         } catch (e: Exception) {
             if (e is CancellationException) {
-                MarkerUtils.removeMarker(installPath, Marker.DOWNLOAD_IN_PROGRESS_MARKER)
+                if (!filesOnly) MarkerUtils.removeMarker(installPath, Marker.DOWNLOAD_IN_PROGRESS_MARKER)
                 downloadInfo.persistProgressSnapshot()
                 downloadInfo.setActive(false)
                 throw e
             }
             Timber.tag(TAG).e(e, "Download failed for ${game.title}: ${e.message}")
-            MarkerUtils.removeMarker(installPath, Marker.DOWNLOAD_IN_PROGRESS_MARKER)
+            if (!filesOnly) MarkerUtils.removeMarker(installPath, Marker.DOWNLOAD_IN_PROGRESS_MARKER)
             downloadInfo.updateStatusMessage("Failed: ${e.message}")
             downloadInfo.setProgress(-1f)
             downloadInfo.setActive(false)

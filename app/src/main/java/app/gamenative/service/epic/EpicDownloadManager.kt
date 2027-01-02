@@ -143,8 +143,10 @@ class EpicDownloadManager @Inject constructor(
         dlcIds: List<Int>,
         commonRedistDir: File? = null,
         dlcOnly: Boolean = false,
+        filesOnly: Boolean = false,
     ): Result<Unit> = withContext(Dispatchers.IO) {
         try {
+            require(!filesOnly || (!dlcOnly && dlcIds.isEmpty())) { "Files-only downloads accept the base game only" }
 
             Timber.tag("Epic").i("Starting ${if (dlcOnly) "DLC-only " else ""}download for ${game.title} to $installPath")
 
@@ -154,11 +156,11 @@ class EpicDownloadManager @Inject constructor(
             }
 
             File(installPath).mkdirs()
-            MarkerUtils.addMarker(installPath, Marker.DOWNLOAD_IN_PROGRESS_MARKER)
+            if (!filesOnly) MarkerUtils.addMarker(installPath, Marker.DOWNLOAD_IN_PROGRESS_MARKER)
 
             // Emit download started event so UI can attach progress listeners
             val gameId = game.id
-            app.gamenative.PluviaApp.events.emitJava(
+            if (!filesOnly) app.gamenative.PluviaApp.events.emitJava(
                 app.gamenative.events.AndroidEvent.DownloadStatusChanged(gameId, true),
             )
 
@@ -336,7 +338,7 @@ class EpicDownloadManager @Inject constructor(
                 val pendingFiles = files.filter { file ->
                     if (!downloadInfo.isActive()) {
                         // The enclosing catch never runs on this return path, so clean up here
-                        MarkerUtils.removeMarker(installPath, Marker.DOWNLOAD_IN_PROGRESS_MARKER)
+                        if (!filesOnly) MarkerUtils.removeMarker(installPath, Marker.DOWNLOAD_IN_PROGRESS_MARKER)
                         return@withContext Result.failure(Exception("Download cancelled"))
                     }
                     // Whole-file SHA-1 per existing file, serial — show live (k/N) so a large
@@ -441,9 +443,11 @@ class EpicDownloadManager @Inject constructor(
 
             // Manifest fetches report a cancel as an ordinary failure, so a cancelled run can reach here.
             if (!downloadInfo.isActive()) {
-                MarkerUtils.removeMarker(installPath, Marker.DOWNLOAD_IN_PROGRESS_MARKER)
+                if (!filesOnly) MarkerUtils.removeMarker(installPath, Marker.DOWNLOAD_IN_PROGRESS_MARKER)
                 return@withContext Result.failure(Exception("Download cancelled"))
             }
+
+            if (filesOnly) return@withContext Result.success(Unit)
 
             val existingState = EpicInstallState.read(installPath)
             if (base != null) {
@@ -493,7 +497,7 @@ class EpicDownloadManager @Inject constructor(
                 }
             }
 
-            MarkerUtils.removeMarker(installPath, Marker.DOWNLOAD_IN_PROGRESS_MARKER)
+            if (!filesOnly) MarkerUtils.removeMarker(installPath, Marker.DOWNLOAD_IN_PROGRESS_MARKER)
             MarkerUtils.addMarker(installPath, Marker.DOWNLOAD_COMPLETE_MARKER)
 
             // Clean up and update UI
@@ -506,7 +510,7 @@ class EpicDownloadManager @Inject constructor(
             downloadInfo.emitProgressChange()
 
             // Notify UI that installation status changed
-            app.gamenative.PluviaApp.events.emitJava(
+            if (!filesOnly) app.gamenative.PluviaApp.events.emitJava(
                 app.gamenative.events.AndroidEvent.LibraryInstallStatusChanged(gameId, app.gamenative.data.GameSource.EPIC),
             )
             GameFileDetection.ensureForInstall(context, GameSource.EPIC, gameId)
@@ -521,7 +525,7 @@ class EpicDownloadManager @Inject constructor(
             Result.success(Unit)
         } catch (e: Exception) {
             Timber.tag("Epic").e(e, "Download failed: ${e.message}")
-            MarkerUtils.removeMarker(installPath, Marker.DOWNLOAD_IN_PROGRESS_MARKER)
+            if (!filesOnly) MarkerUtils.removeMarker(installPath, Marker.DOWNLOAD_IN_PROGRESS_MARKER)
             downloadInfo.updateStatusMessage("Failed: ${e.message}")
             downloadInfo.setProgress(-1.0f)
             downloadInfo.setActive(false)
@@ -529,7 +533,7 @@ class EpicDownloadManager @Inject constructor(
         } finally {
             // Always emit download stopped event
             val gameId = game.id ?: 0
-            app.gamenative.PluviaApp.events.emitJava(
+            if (!filesOnly) app.gamenative.PluviaApp.events.emitJava(
                 app.gamenative.events.AndroidEvent.DownloadStatusChanged(gameId, false),
             )
         }

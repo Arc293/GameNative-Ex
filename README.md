@@ -34,6 +34,12 @@ Track overall and per-depot progress under **Downloads → Clean files**. Pause,
 
 The default destination is app-specific external storage. For another writable local folder, allow the requested Android storage access. Local SD/USB folders are supported when mounted and writable; cloud document providers are not. Some Linux/macOS depots need a case-sensitive filesystem or symbolic links, which Android shared storage may not support. Use **Use internal app folder** for private app storage, or choose another compatible destination; app-specific files are removed when the app is uninstalled. Unsupported destinations report the required filesystem capability rather than changing filenames or dropping files. Downloading a Linux depot does not add native Linux game execution support.
 
+## Non-Steam game files only
+
+Open an owned **GOG, Epic, Amazon Games, EA or Ubisoft** title, then select **Download files only**. Pick a writable local folder (including mounted SD cards and USB drives). The preview shows the new game subfolder that will be created. Existing folders and GameNative-managed installations are never overwritten; use the same saved job to resume. GOG and Epic download the base Windows game in your default container language (with the existing store language fallback). Other stores use their available package selection. Separate GOG dependencies, GameNative install metadata, shader-pool downloads, cloud saves, and container setup are not included. The export does not change the installed status in the library.
+
+Track, pause, resume and cancel these jobs from the title's download-only dialog or **Downloads → Clean files → Non-Steam file downloads**. The ordinary download limit also applies. Cancel leaves partial files in the selected location; pause/resume verifies files through the store downloader. A game may still require its official launcher, DRM, prerequisites, or a compatible filesystem; this mode does not bypass them. Cloud document providers and Android-restricted folders are not supported by the native transfer engines.
+
 ## Included tools
 
 | Tool | Behavior |

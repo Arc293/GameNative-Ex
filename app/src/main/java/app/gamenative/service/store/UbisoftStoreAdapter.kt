@@ -88,6 +88,10 @@ object UbisoftStoreAdapter : StoreAdapter {
     override suspend fun install(context: Context, game: StoreGame, installDir: File, progress: DownloadInfo): String =
         UbisoftStore.install(context, ubisoftGame(game), installDir, progress).getOrThrow().manifestId
 
+    override suspend fun downloadFilesOnly(context: Context, game: StoreGame, output: File, progress: DownloadInfo) {
+        UbisoftStore.install(context, ubisoftGame(game), output, progress, filesOnly = true).getOrThrow()
+    }
+
     override fun executable(game: StoreGame, installDir: File): String? =
         UbisoftStore.installedRecord(installDir)?.let { UbisoftHelperDeployment.EXECUTABLE }
 

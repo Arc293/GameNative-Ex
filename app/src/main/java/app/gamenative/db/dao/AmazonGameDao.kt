@@ -13,6 +13,9 @@ import kotlinx.coroutines.flow.Flow
  */
 @Dao
 interface AmazonGameDao {
+    @Query("SELECT install_path FROM amazon_games WHERE install_path != ''")
+    suspend fun getAllInstallPaths(): List<String>
+
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertAll(games: List<AmazonGame>)

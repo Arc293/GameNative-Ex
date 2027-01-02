@@ -16,6 +16,9 @@ import timber.log.Timber
  */
 @Dao
 interface EpicGameDao {
+    @Query("SELECT install_path FROM epic_games WHERE install_path != ''")
+    suspend fun getAllInstallPaths(): List<String>
+
     @Query("SELECT * FROM epic_games WHERE catalog_id IN (:catalogIds)")
     suspend fun getGamesByCatalogIds(catalogIds: List<String>): List<EpicGame>
 

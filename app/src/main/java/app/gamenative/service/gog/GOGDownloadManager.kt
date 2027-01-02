@@ -30,6 +30,8 @@ import app.gamenative.utils.Net
 import org.json.JSONArray
 import org.json.JSONObject
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.CoroutineScope
 import java.io.ByteArrayOutputStream
 import java.io.BufferedOutputStream
@@ -159,8 +161,10 @@ class GOGDownloadManager @Inject constructor(
         language: String = GOGConstants.GOG_FALLBACK_DOWNLOAD_LANGUAGE,
         dlcIds: Set<String> = emptySet(),
         supportDir: File? = null,
+        filesOnly: Boolean = false,
     ): Result<Set<String>> = withContext(Dispatchers.IO) {
         try {
+            require(!filesOnly || (dlcIds.isEmpty() && supportDir == null)) { "Files-only downloads accept the base game without separate dependencies" }
             Timber.tag("GOG").i("Starting download for game $gameId to ${installPath.absolutePath}")
 
             if(supportDir != null) {
@@ -179,14 +183,14 @@ class GOGDownloadManager @Inject constructor(
             Timber.tag("GOG").d("Database game ID: ${dbGame.id}, title: ${dbGame.title}")
 
             // Emit download started event so UI can attach progress listeners
-            app.gamenative.PluviaApp.events.emitJava(
+            if (!filesOnly) app.gamenative.PluviaApp.events.emitJava(
                 app.gamenative.events.AndroidEvent.DownloadStatusChanged(gameId.toIntOrNull() ?: 0, true),
             )
 
             downloadInfo.updateStatusMessage("Fetching builds...")
 
             // Step 1: Get available builds — prefer Gen 2, fall back to Gen 1 (legacy), on the installed build's branch
-            val previousManifest = GOGManifestUtils.readLocalManifest(installPath)
+            val previousManifest = if (filesOnly) null else GOGManifestUtils.readLocalManifest(installPath)
             val selectedBuild = selectWindowsBuild(
                 gameId,
                 previousManifest?.optString(GOGManifestUtils.KEY_BUILD_ID, ""),
@@ -230,6 +234,7 @@ class GOGDownloadManager @Inject constructor(
                     dlcIds = dlcIds,
                     supportDir = supportDir,
                     previousManifest = previousManifest,
+                    filesOnly = filesOnly,
                 )
             }
 
@@ -366,7 +371,7 @@ class GOGDownloadManager @Inject constructor(
             var verifyIndex = 0
             gameFiles = gameFiles.filter { file ->
                 if (!downloadInfo.isActive()) {
-                    MarkerUtils.removeMarker(installPath.absolutePath, Marker.DOWNLOAD_IN_PROGRESS_MARKER)
+                    if (!filesOnly) MarkerUtils.removeMarker(installPath.absolutePath, Marker.DOWNLOAD_IN_PROGRESS_MARKER)
                     return@withContext Result.failure(Exception("Download cancelled"))
                 }
                 // Whole-file MD5 per existing file, serial — tens of minutes for a large
@@ -385,7 +390,7 @@ class GOGDownloadManager @Inject constructor(
             var supportVerifyIndex = 0
             supportFiles = supportFiles.filter { file ->
                 if (!downloadInfo.isActive()) {
-                    MarkerUtils.removeMarker(installPath.absolutePath, Marker.DOWNLOAD_IN_PROGRESS_MARKER)
+                    if (!filesOnly) MarkerUtils.removeMarker(installPath.absolutePath, Marker.DOWNLOAD_IN_PROGRESS_MARKER)
                     return@withContext Result.failure(Exception("Download cancelled"))
                 }
                 supportVerifyIndex += 1
@@ -524,14 +529,15 @@ class GOGDownloadManager @Inject constructor(
 
             // Mark download as in-progress so UI and install checks can detect partial installs
             installPath.mkdirs()
-            MarkerUtils.addMarker(installPath.absolutePath, Marker.DOWNLOAD_IN_PROGRESS_MARKER)
+            if (!filesOnly) MarkerUtils.addMarker(installPath.absolutePath, Marker.DOWNLOAD_IN_PROGRESS_MARKER)
 
             downloadInfo.updateStatusMessage("Downloading...")
 
             // Cache lives on internal storage: on exFAT SD cards (dirsync mount) every
             // create/rename/delete in the cache dir is a synchronous directory flush,
             // which dominates download time for small chunks.
-            val chunkCacheDir = File(context.cacheDir, "gog_chunks/$gameId")
+            val cacheKey = if (filesOnly) "files-only-" + java.util.UUID.nameUUIDFromBytes(installPath.canonicalPath.toByteArray()) else gameId
+            val chunkCacheDir = File(context.cacheDir, "gog_chunks/$cacheKey")
             chunkCacheDir.mkdirs()
             gameInstallDir.mkdirs()
 
@@ -594,7 +600,7 @@ class GOGDownloadManager @Inject constructor(
 
             if (downloadAndAssembleResult.isFailure) {
                 // Keep the chunk cache so an interrupted download can resume from it
-                MarkerUtils.removeMarker(installPath.absolutePath, Marker.DOWNLOAD_IN_PROGRESS_MARKER)
+                if (!filesOnly) MarkerUtils.removeMarker(installPath.absolutePath, Marker.DOWNLOAD_IN_PROGRESS_MARKER)
                 return@withContext failureOf(downloadAndAssembleResult)
             }
 
@@ -615,7 +621,7 @@ class GOGDownloadManager @Inject constructor(
                 val dependencyResult = downloadDependencies(gameId, dependencies, installPath, supportDir, downloadInfo)
                 if (dependencyResult.isFailure) {
                     if (!downloadInfo.isActive()) {
-                        MarkerUtils.removeMarker(installPath.absolutePath, Marker.DOWNLOAD_IN_PROGRESS_MARKER)
+                        if (!filesOnly) MarkerUtils.removeMarker(installPath.absolutePath, Marker.DOWNLOAD_IN_PROGRESS_MARKER)
                         return@withContext failureOf(dependencyResult)
                     }
                     Timber.tag("GOG").w("Failed to install Dependencies: ${dependencyResult.exceptionOrNull()?.message}")
@@ -626,6 +632,11 @@ class GOGDownloadManager @Inject constructor(
             // Step 11: Cleanup
             NativeTreeDelete.deleteTreeFast(chunkCacheDir)
 
+            if (filesOnly) {
+                currentCoroutineContext().ensureActive()
+                check(downloadInfo.isActive()) { "Download cancelled" }
+                return@withContext Result.success(plannedDlcIds)
+            }
             val coveredProductIds = depots.map { it.productId }.toSet()
             removeFilesDroppedByBuild(installPath, previousManifest, selectedBuild, effectiveLang, coveredProductIds, installedFilePaths)
             saveManifestToGameDir(installPath, gameManifest, selectedBuild, effectiveLang, coveredProductIds, installedFilePaths)
@@ -634,7 +645,7 @@ class GOGDownloadManager @Inject constructor(
                 val bonusResult = GOGBonusDlcInstaller.install(context, installPath, bonusPlans, downloadInfo)
                 if (bonusResult.isFailure) {
                     markBonusInstallFailed(gameId, downloadInfo, bonusResult)
-                    MarkerUtils.removeMarker(installPath.absolutePath, Marker.DOWNLOAD_IN_PROGRESS_MARKER)
+                    if (!filesOnly) MarkerUtils.removeMarker(installPath.absolutePath, Marker.DOWNLOAD_IN_PROGRESS_MARKER)
                     return@withContext failureOf(bonusResult)
                 }
             }
@@ -650,12 +661,12 @@ class GOGDownloadManager @Inject constructor(
             downloadInfo.emitProgressChange()
 
             // Emit download stopped event on failure
-            app.gamenative.PluviaApp.events.emitJava(
+            if (!filesOnly) app.gamenative.PluviaApp.events.emitJava(
                 app.gamenative.events.AndroidEvent.DownloadStatusChanged(gameId.toIntOrNull() ?: 0, false),
             )
 
             // Ensure in-progress marker is cleared on failure
-            MarkerUtils.removeMarker(installPath.absolutePath, Marker.DOWNLOAD_IN_PROGRESS_MARKER)
+            if (!filesOnly) MarkerUtils.removeMarker(installPath.absolutePath, Marker.DOWNLOAD_IN_PROGRESS_MARKER)
 
             Result.failure(e)
         }
@@ -993,6 +1004,7 @@ class GOGDownloadManager @Inject constructor(
         dlcIds: Set<String>,
         supportDir: File?,
         previousManifest: JSONObject?,
+        filesOnly: Boolean = false,
     ): Result<Set<String>> = withContext(Dispatchers.IO) {
         try {
             Timber.tag("GOG").i("Starting Gen 1 (legacy) download for game $gameId")
@@ -1178,6 +1190,11 @@ class GOGDownloadManager @Inject constructor(
                 }
             }
 
+            if (filesOnly) {
+                currentCoroutineContext().ensureActive()
+                check(downloadInfo.isActive()) { "Download cancelled" }
+                return@withContext Result.success(plannedDlcIds)
+            }
             val installedFilePaths = allV1Files.filter { !it.file.isSupport }.map { it.file.path }
             removeFilesDroppedByBuild(installPath, previousManifest, selectedBuild, effectiveLang, productIds, installedFilePaths)
             saveManifestToGameDir(installPath, gameManifest, selectedBuild, effectiveLang, productIds, installedFilePaths)
@@ -1199,7 +1216,7 @@ class GOGDownloadManager @Inject constructor(
             downloadInfo.setProgress(-1.0f)
             downloadInfo.setActive(false)
             downloadInfo.emitProgressChange()
-            app.gamenative.PluviaApp.events.emitJava(
+            if (!filesOnly) app.gamenative.PluviaApp.events.emitJava(
                 app.gamenative.events.AndroidEvent.DownloadStatusChanged(gameId.toIntOrNull() ?: 0, false),
             )
             Result.failure(e)

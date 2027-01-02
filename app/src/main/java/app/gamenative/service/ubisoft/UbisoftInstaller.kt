@@ -76,6 +76,7 @@ class UbisoftInstaller(
         language: String?,
         ownedIds: Set<Long>,
         progress: UbisoftProgress,
+        filesOnly: Boolean = false,
     ): UbisoftInstallRecord = withContext(Dispatchers.IO) {
         val manifest = UbisoftManifest.parse(manifestBytes)
         manifest.requireSupported()
@@ -172,10 +173,14 @@ class UbisoftInstaller(
             gameVersion = manifest.gameVersion,
             installBytes = plan.installBytes,
         )
-        File(metaDir, MANIFEST_FILE).writeBytes(manifestBytes)
-        File(metaDir, CONFIG_FILE).writeText(game.configuration)
-        File(metaDir, RECORD_FILE).writeText(record.toJson().toString())
+        if (!filesOnly) {
+            File(metaDir, MANIFEST_FILE).writeBytes(manifestBytes)
+            File(metaDir, CONFIG_FILE).writeText(game.configuration)
+            File(metaDir, RECORD_FILE).writeText(record.toJson().toString())
+        }
         stateFile.delete()
+        if (filesOnly) metaDir.delete() // only removes an empty, downloader-created directory
+
         Timber.i("Ubisoft install %d build %s complete", game.productId, game.latestManifest)
         record
     }
