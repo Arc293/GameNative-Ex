@@ -2,6 +2,8 @@ name: GameNative-Ex
 on:
   push:
     branches: [master]
+  pull_request:
+    branches: [master]
   schedule:
     - cron: '23 */6 * * *'
   workflow_dispatch:
@@ -19,7 +21,7 @@ concurrency:
 
 jobs:
   plan:
-    if: github.repository == 'Arc293/GameNative-Ex' && github.ref == 'refs/heads/master'
+    if: github.repository == 'Arc293/GameNative-Ex' && (github.ref == 'refs/heads/master' || github.event_name == 'pull_request')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -81,7 +83,7 @@ jobs:
           java-version: '17'
       - run: touch local.properties
       - run: git submodule update --init --recursive iq80-leveldb/upstream snappy-java/upstream
-      - run: ./gradlew --max-workers=2 :app:testModernDebugUnitTest --tests 'app.gamenative.ex.*' --tests 'app.gamenative.service.download.*' --tests '*GamepadEnvironmentTest' --tests '*SteamQrAuthPollerTest' --stacktrace
+      - run: ./gradlew --max-workers=2 :app:testLegacyDebugUnitTest --tests 'app.gamenative.ex.*' --tests 'app.gamenative.service.download.*' --tests '*GamepadEnvironmentTest' --tests '*SteamQrAuthPollerTest' --stacktrace
 
   native:
     needs: plan
@@ -141,19 +143,30 @@ jobs:
         run: |
           set -euo pipefail
           code=$((10000 + GITHUB_RUN_NUMBER))
-          ./gradlew --max-workers=2 :app:assembleModernRelease -PexVersionCode="$code" -PexRevision="$REVISION"
+          ./gradlew --max-workers=2 :app:assembleLegacyRelease -PexVersionCode="$code" -PexRevision="$REVISION"
           aapt=$(find "$ANDROID_HOME/build-tools" -name aapt | sort -V | tail -1)
-          "$aapt" dump badging app/build/outputs/apk/modern/release/*.apk > "$RUNNER_TEMP/badging"
-          grep -F "versionCode='$code' versionName='$VERSION'" "$RUNNER_TEMP/badging"
+          "$aapt" dump badging app/build/outputs/apk/legacy/release/*.apk > "$RUNNER_TEMP/badging"
+          grep -F "package: name='app.gamenative.steamidra' versionCode='$code' versionName='$VERSION'" "$RUNNER_TEMP/badging"
+          grep -Fx "targetSdkVersion:'28'" "$RUNNER_TEMP/badging"
+          apk=$(find app/build/outputs/apk/legacy/release -maxdepth 1 -name '*.apk' -print -quit)
+          nm="$ANDROID_HOME/ndk/27.3.13750724/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
+          for lib in libgamenative_gpu.so libevshim.so libgndownload.so; do
+            unzip -p "$apk" "lib/arm64-v8a/$lib" > "$RUNNER_TEMP/$lib"
+            "$nm" -D --defined-only --format=posix "$RUNNER_TEMP/$lib" | awk '{print $1}' | sort -u > "$RUNNER_TEMP/packaged-symbols"
+            "$nm" -D --defined-only --format=posix "app/src/main/jniLibs/arm64-v8a/$lib" | awk '{print $1}' | sort -u > "$RUNNER_TEMP/built-symbols"
+            test -s "$RUNNER_TEMP/packaged-symbols"
+            cmp "$RUNNER_TEMP/packaged-symbols" "$RUNNER_TEMP/built-symbols"
+          done
           echo "GameNative-Ex $VERSION (Android code $code)" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
-          name: modern
-          path: app/build/outputs/apk/modern/release/*.apk
+          name: legacy
+          path: app/build/outputs/apk/legacy/release/*.apk
           if-no-files-found: error
           retention-days: 7
 
   promote:
+    if: github.event_name != 'pull_request'
     needs: [plan, tests, native, apk]
     runs-on: ubuntu-latest
     permissions:
@@ -178,14 +191,14 @@ jobs:
 
   publish:
     needs: [plan, promote, apk]
-    if: needs.promote.outputs.ready == 'true' && vars.EX_RELEASES == 'enabled'
+    if: github.event_name != 'pull_request' && needs.promote.outputs.ready == 'true' && vars.EX_RELEASES == 'enabled'
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: modern
+          name: legacy
       - name: Sign and verify APK
         env:
           KEYSTORE: ${{ secrets.EX_KEYSTORE }}
