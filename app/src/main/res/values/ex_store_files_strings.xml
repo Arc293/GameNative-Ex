@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="ex_store_files_title">Download files only</string>
+    <string name="ex_store_files_close">Close</string>
+    <string name="ex_store_files_explanation">Download the owned game payload to a new folder on your device, SD card or USB storage. No game container, installation registration, cloud-save sync or GameNative fixes. GOG and Epic download the base game; DLC can be installed normally. Store DRM still applies.</string>
+    <string name="ex_store_files_language">Download language: %1$s (your default container language)</string>
+    <string name="ex_store_files_destination">Local destination folder</string>
+    <string name="ex_store_files_choose">Choose folder</string>
+    <string name="ex_store_files_output">Game files will be saved in: %1$s</string>
+    <string name="ex_store_files_local_only">Choose a local device, SD card or USB folder, or enter its absolute path.</string>
+    <string name="ex_store_files_permission">Direct download engines need Android storage access to write to your selected folder.</string>
+    <string name="ex_store_files_allow">Allow folder access</string>
+    <string name="ex_store_files_start">Download game files</string>
+    <string name="ex_store_files_jobs">Non-Steam file downloads</string>
+    <string name="ex_store_files_empty">No standalone game file downloads yet.</string>
+    <string name="ex_store_files_queued">Queued</string>
+    <string name="ex_store_files_downloading">Downloading</string>
+    <string name="ex_store_files_paused">Paused</string>
+    <string name="ex_store_files_completed">Complete</string>
+    <string name="ex_store_files_failed">Download failed</string>
+    <string name="ex_store_files_cancelled">Cancelled</string>
+    <string name="ex_store_files_pause">Pause</string>
+    <string name="ex_store_files_resume">Resume / retry</string>
+    <string name="ex_store_files_cancel">Cancel</string>
+</resources>

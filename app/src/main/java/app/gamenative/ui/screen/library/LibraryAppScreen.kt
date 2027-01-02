@@ -971,6 +971,10 @@ fun AppScreen(
                     app.gamenative.ex.ui.CleanFilesButton(libraryItem.gameId, libraryItem.name)
                 }
             }
+        } else if (app.gamenative.ex.storefiles.StoreFilesDownloads.supports(libraryItem.gameSource) && !libraryItem.isRecommended) {
+            Box(Modifier.align(Alignment.TopEnd).statusBarsPadding().displayCutoutPadding().padding(16.dp)) {
+                app.gamenative.ex.ui.StoreFilesButton(libraryItem)
+            }
         }
     }
 }

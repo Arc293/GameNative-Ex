@@ -71,5 +71,6 @@ fun CleanJobsContent(modifier: Modifier = Modifier, scroll: Boolean = true) {
                 }
             }
         }
+        StoreFilesJobsContent()
     }
 }

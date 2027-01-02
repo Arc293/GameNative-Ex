@@ -15,6 +15,9 @@ import kotlinx.coroutines.flow.Flow
  */
 @Dao
 interface GOGGameDao {
+    @Query("SELECT install_path FROM gog_games WHERE install_path != ''")
+    suspend fun getAllInstallPaths(): List<String>
+
 
     // SQLite (and Room's expanded IN lists) bind each entry separately; Android's default bind
     // limit is 999, so chunk large hidden sets to stay well under it.

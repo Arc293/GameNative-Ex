@@ -202,13 +202,20 @@ object EaStore : StoreAdapter {
         liveBuild(EaAuthManager.accessToken(context), game.productId)?.version
     }
 
-    override suspend fun install(context: Context, game: StoreGame, installDir: File, progress: DownloadInfo): String = withContext(Dispatchers.IO) {
+    override suspend fun install(context: Context, game: StoreGame, installDir: File, progress: DownloadInfo): String =
+        transfer(context, game, installDir, progress, filesOnly = false)
+
+    override suspend fun downloadFilesOnly(context: Context, game: StoreGame, output: File, progress: DownloadInfo) {
+        transfer(context, game, output, progress, filesOnly = true)
+    }
+
+    private suspend fun transfer(context: Context, game: StoreGame, installDir: File, progress: DownloadInfo, filesOnly: Boolean): String = withContext(Dispatchers.IO) {
         EaHelperArchive.download(context) {}
         val token = EaAuthManager.accessToken(context)
         val build = liveBuild(token, game.productId) ?: error("EA has no build of ${game.title} to download")
         val url = downloadUrl(token, game.productId, build.buildId)
         val plan = EaZipInstaller.plan(url, installDir)
-        requireLaunchable(context, game, plan, url, installDir)
+        if (!filesOnly) requireLaunchable(context, game, plan, url, installDir)
         val total = plan.entries.filterNot { it.isDirectory }.sumOf { it.compressedSize }
         val done = java.util.concurrent.atomic.AtomicLong(total - plan.pendingBytes)
         progress.setTotalExpectedBytes(total)

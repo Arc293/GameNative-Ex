@@ -60,6 +60,11 @@ interface StoreAdapter {
      */
     suspend fun install(context: Context, game: StoreGame, installDir: File, progress: DownloadInfo): String
 
+    /** Extract entitled game files without registering an install or preparing a prefix. */
+    suspend fun downloadFilesOnly(context: Context, game: StoreGame, output: File, progress: DownloadInfo) {
+        throw UnsupportedOperationException("Files-only downloads are not supported by $displayName")
+    }
+
     /** The executable the container starts by default, relative to the install folder. */
     fun executable(game: StoreGame, installDir: File): String?
 

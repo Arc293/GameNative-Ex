@@ -224,6 +224,10 @@
             android:name=".ex.clean.CleanDownloadForegroundService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+        <service
+            android:name=".ex.storefiles.StoreFilesForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
 
         <service
             android:name=".service.SteamService"
