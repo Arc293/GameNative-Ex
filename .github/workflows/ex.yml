@@ -81,7 +81,7 @@ jobs:
           java-version: '17'
       - run: touch local.properties
       - run: git submodule update --init --recursive iq80-leveldb/upstream snappy-java/upstream
-      - run: ./gradlew --max-workers=2 :app:testModernDebugUnitTest --tests 'app.gamenative.ex.*' --tests 'app.gamenative.service.download.*' --tests '*GamepadEnvironmentTest' --tests '*SteamQrAuthPollerTest' --stacktrace
+      - run: ./gradlew --max-workers=2 :app:testLegacyDebugUnitTest --tests 'app.gamenative.ex.*' --tests 'app.gamenative.service.download.*' --tests '*GamepadEnvironmentTest' --tests '*SteamQrAuthPollerTest' --stacktrace
 
   native:
     needs: plan
@@ -141,15 +141,20 @@ jobs:
         run: |
           set -euo pipefail
           code=$((10000 + GITHUB_RUN_NUMBER))
-          ./gradlew --max-workers=2 :app:assembleModernRelease -PexVersionCode="$code" -PexRevision="$REVISION"
+          ./gradlew --max-workers=2 :app:assembleLegacyRelease -PexVersionCode="$code" -PexRevision="$REVISION"
           aapt=$(find "$ANDROID_HOME/build-tools" -name aapt | sort -V | tail -1)
-          "$aapt" dump badging app/build/outputs/apk/modern/release/*.apk > "$RUNNER_TEMP/badging"
-          grep -F "versionCode='$code' versionName='$VERSION'" "$RUNNER_TEMP/badging"
+          "$aapt" dump badging app/build/outputs/apk/legacy/release/*.apk > "$RUNNER_TEMP/badging"
+          grep -F "package: name='app.gamenative.steamidra' versionCode='$code' versionName='$VERSION'" "$RUNNER_TEMP/badging"
+          grep -Fx "targetSdkVersion:'28'" "$RUNNER_TEMP/badging"
+          apk=$(find app/build/outputs/apk/legacy/release -maxdepth 1 -name '*.apk' -print -quit)
+          for lib in libgamenative_gpu.so libevshim.so libgndownload.so; do
+            unzip -p "$apk" "lib/arm64-v8a/$lib" | cmp - "app/src/main/jniLibs/arm64-v8a/$lib"
+          done
           echo "GameNative-Ex $VERSION (Android code $code)" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
-          name: modern
-          path: app/build/outputs/apk/modern/release/*.apk
+          name: legacy
+          path: app/build/outputs/apk/legacy/release/*.apk
           if-no-files-found: error
           retention-days: 7
 
@@ -185,7 +190,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: modern
+          name: legacy
       - name: Sign and verify APK
         env:
           KEYSTORE: ${{ secrets.EX_KEYSTORE }}
