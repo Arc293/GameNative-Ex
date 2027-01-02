@@ -1,0 +1,21 @@
+name: Non-Steam file-download validation
+on:
+  push:
+    branches: ['dot/non-steam-files-only-ci']
+permissions:
+  contents: read
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - run: touch local.properties
+      - run: git submodule update --init --recursive iq80-leveldb/upstream snappy-java/upstream
+      - run: ./gradlew --max-workers=2 :app:testModernDebugUnitTest --tests 'app.gamenative.ex.storefiles.*' --tests 'app.gamenative.service.download.*' --stacktrace
